@@ -22,3 +22,8 @@ dist/
 
 # VS Code
 .vscode/
+
+*.db
+*.db-shm
+*.db-wal
+*.sqlite3
