@@ -2149,6 +2149,342 @@ def manager_decision(
     return serialize_loan(loan, db)
 
 
+
+
+# =========================================================
+# RISK OFFICER - JWT + BACKEND FILTERING/PAGINATION
+# =========================================================
+
+@app.get("/api/v1/loans/risk-officer")
+def get_risk_officer_queue_v1(
+    page: int = Query(1, ge=1),
+    limit: int = Query(10, ge=1, le=100),
+    status: Optional[str] = Query(None),
+    assignment: Optional[str] = Query(None),
+    amount: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    current_user: User = Depends(require_roles(["RISK_OFFICER"])),
+    db: Session = Depends(get_db)
+):
+    query = db.query(Loan).filter(
+        Loan.branch_code == current_user.branch_code,
+        Loan.status.in_(["Risk Pending", "Risk Completed"]),
+        or_(
+            Loan.assigned_risk_officer_code == None,
+            Loan.assigned_risk_officer_code == current_user.employee_code,
+        )
+    )
+
+    if status and status != "all":
+        query = query.filter(Loan.status == status)
+
+    if assignment == "available":
+        query = query.filter(Loan.assigned_risk_officer_code == None)
+
+    if assignment == "mine":
+        query = query.filter(
+            Loan.assigned_risk_officer_code == current_user.employee_code
+        )
+
+    if amount == "below5":
+        query = query.filter(Loan.loan_amount < 500000)
+
+    if amount == "above5":
+        query = query.filter(Loan.loan_amount >= 500000)
+
+    if search and search.strip():
+        search_value = f"%{search.strip()}%"
+
+        query = query.filter(
+            or_(
+                Loan.customer_name.ilike(search_value),
+                Loan.customer_username.ilike(search_value),
+                Loan.customer_code.ilike(search_value),
+                Loan.loan_code.ilike(search_value),
+                Loan.loan_type.ilike(search_value),
+                Loan.status.ilike(search_value),
+            )
+        )
+
+    query = query.order_by(Loan.created_at.desc())
+
+    loans, pagination = paginate_query(query, page, limit)
+
+    return {
+        "items": [serialize_loan(loan, db) for loan in loans],
+        **pagination
+    }
+
+
+@app.put("/api/v1/loans/{loan_code}/claim-risk-officer")
+def claim_risk_officer_task_v1(
+    loan_code: str,
+    current_user: User = Depends(require_roles(["RISK_OFFICER"])),
+    db: Session = Depends(get_db)
+):
+    loan = db.query(Loan).filter(Loan.loan_code == loan_code).first()
+
+    if not loan:
+        raise HTTPException(status_code=404, detail="Loan not found")
+
+    if loan.branch_code != current_user.branch_code:
+        raise HTTPException(status_code=403, detail="Cannot claim another branch loan")
+
+    if loan.assigned_risk_officer_code and loan.assigned_risk_officer_code != current_user.employee_code:
+        raise HTTPException(status_code=400, detail="Risk review already claimed by another officer")
+
+    loan.assigned_risk_officer_code = current_user.employee_code
+    loan.assigned_risk_officer_name = current_user.name
+
+    create_audit(
+        db=db,
+        action="Risk Review Claimed",
+        loan_code=loan.loan_code,
+        performed_by=current_user.employee_code,
+        performed_by_name=current_user.name,
+        role=current_user.role,
+        details=f"{current_user.name} claimed risk review for loan {loan.loan_code}",
+    )
+
+    db.commit()
+    db.refresh(loan)
+
+    return serialize_loan(loan, db)
+
+
+@app.post("/api/v1/loans/{loan_code}/predict-risk")
+def predict_risk_v1(
+    loan_code: str,
+    data: RiskPredictionInput,
+    current_user: User = Depends(require_roles(["RISK_OFFICER"])),
+    db: Session = Depends(get_db)
+):
+    loan = db.query(Loan).filter(Loan.loan_code == loan_code).first()
+
+    if not loan:
+        raise HTTPException(status_code=404, detail="Loan not found")
+
+    if loan.branch_code != current_user.branch_code:
+        raise HTTPException(status_code=403, detail="Cannot review another branch loan")
+
+    if loan.assigned_risk_officer_code != current_user.employee_code:
+        raise HTTPException(status_code=403, detail="You must claim this risk review first")
+
+    if loan.status != "Risk Pending":
+        raise HTTPException(status_code=400, detail="Only risk pending loans can be predicted")
+
+    result = calculate_risk(data)
+
+    report = RiskReport(
+        loan_code=loan.loan_code,
+        prediction_status=result["prediction_status"],
+        approved_probability=result["approved_probability"],
+        rejected_probability=result["rejected_probability"],
+        suggested_status=result["suggested_status"],
+        total_assets_value=result["total_assets_value"],
+        loan_to_income_ratio=result["loan_to_income_ratio"],
+        loan_to_assets_ratio=result["loan_to_assets_ratio"],
+        asset_to_income_ratio=result["asset_to_income_ratio"],
+        risk_score=result["risk_score"],
+        risk_level=result["risk_level"],
+        risk_reasons=result["risk_reasons"],
+        created_by=current_user.employee_code,
+        created_by_name=current_user.name,
+        created_at=datetime.utcnow(),
+    )
+
+    db.add(report)
+
+    loan.status = "Risk Completed"
+    loan.risk_reviewed_by = current_user.employee_code
+    loan.risk_reviewed_by_name = current_user.name
+    loan.risk_reviewed_at = datetime.utcnow()
+
+    create_audit(
+        db=db,
+        action="Risk Report Generated",
+        loan_code=loan.loan_code,
+        performed_by=current_user.employee_code,
+        performed_by_name=current_user.name,
+        role=current_user.role,
+        details=f"{current_user.name} generated risk report for loan {loan.loan_code}",
+    )
+
+    db.commit()
+    db.refresh(loan)
+
+    return serialize_loan(loan, db)
+
+
+@app.put("/api/v1/loans/{loan_code}/forward-to-manager")
+def forward_to_manager_v1(
+    loan_code: str,
+    current_user: User = Depends(require_roles(["RISK_OFFICER"])),
+    db: Session = Depends(get_db)
+):
+    loan = db.query(Loan).filter(Loan.loan_code == loan_code).first()
+
+    if not loan:
+        raise HTTPException(status_code=404, detail="Loan not found")
+
+    if loan.branch_code != current_user.branch_code:
+        raise HTTPException(status_code=403, detail="Cannot forward another branch loan")
+
+    if loan.assigned_risk_officer_code != current_user.employee_code:
+        raise HTTPException(status_code=403, detail="You must claim this risk review first")
+
+    if loan.status != "Risk Completed":
+        raise HTTPException(status_code=400, detail="Only completed risk reports can be forwarded")
+
+    latest_report = get_latest_risk_report(db, loan.loan_code)
+
+    if not latest_report:
+        raise HTTPException(status_code=400, detail="Generate risk report before forwarding to manager")
+
+    loan.status = "Manager Review"
+
+    create_audit(
+        db=db,
+        action="Forwarded to Manager",
+        loan_code=loan.loan_code,
+        performed_by=current_user.employee_code,
+        performed_by_name=current_user.name,
+        role=current_user.role,
+        details=f"{current_user.name} forwarded loan {loan.loan_code} to manager",
+    )
+
+    db.commit()
+    db.refresh(loan)
+
+    return serialize_loan(loan, db)
+
+
+# =========================================================
+# MANAGER - JWT + BACKEND FILTERING/PAGINATION
+# =========================================================
+
+@app.get("/api/v1/loans/manager")
+def get_manager_loans_v1(
+    page: int = Query(1, ge=1),
+    limit: int = Query(10, ge=1, le=100),
+    amount: Optional[str] = Query(None),
+    risk: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    current_user: User = Depends(require_roles(["BANK_MANAGER"])),
+    db: Session = Depends(get_db)
+):
+    query = db.query(Loan).filter(
+        Loan.branch_code == current_user.branch_code,
+        Loan.status == "Manager Review",
+    )
+
+    if amount == "below5":
+        query = query.filter(Loan.loan_amount < 500000)
+
+    if amount == "above5":
+        query = query.filter(Loan.loan_amount >= 500000)
+
+    if risk and risk != "all":
+        risk_loan_codes = (
+            db.query(RiskReport.loan_code)
+            .filter(RiskReport.risk_level == risk)
+            .subquery()
+        )
+        query = query.filter(Loan.loan_code.in_(risk_loan_codes))
+
+    if search and search.strip():
+        search_value = f"%{search.strip()}%"
+
+        query = query.filter(
+            or_(
+                Loan.customer_name.ilike(search_value),
+                Loan.customer_username.ilike(search_value),
+                Loan.customer_code.ilike(search_value),
+                Loan.loan_code.ilike(search_value),
+                Loan.loan_type.ilike(search_value),
+            )
+        )
+
+    query = query.order_by(Loan.created_at.desc())
+
+    loans, pagination = paginate_query(query, page, limit)
+
+    return {
+        "items": [serialize_loan(loan, db) for loan in loans],
+        **pagination
+    }
+
+
+@app.put("/api/v1/loans/{loan_code}/manager-decision")
+def manager_decision_v1(
+    loan_code: str,
+    data: ManagerDecision,
+    current_user: User = Depends(require_roles(["BANK_MANAGER"])),
+    db: Session = Depends(get_db)
+):
+    loan = db.query(Loan).filter(Loan.loan_code == loan_code).first()
+
+    if not loan:
+        raise HTTPException(status_code=404, detail="Loan not found")
+
+    if loan.branch_code != current_user.branch_code:
+        raise HTTPException(
+            status_code=403,
+            detail="You cannot decide another branch loan"
+        )
+
+    if loan.status != "Manager Review":
+        raise HTTPException(
+            status_code=400,
+            detail="Only manager review loans can receive a manager decision"
+        )
+
+    decision = data.decision.strip().lower()
+    reason = (data.reason or "").strip()
+
+    if len(reason) < 10:
+        raise HTTPException(
+            status_code=400,
+            detail="Decision justification is required and must be at least 10 characters"
+        )
+
+    approve_values = ["approve", "approved", "accept", "accepted"]
+    reject_values = ["reject", "rejected", "decline", "declined"]
+    manual_review_values = ["manual_review", "manual review", "review"]
+
+    if decision in approve_values:
+        loan.status = "Approved"
+    elif decision in reject_values:
+        loan.status = "Rejected"
+    elif decision in manual_review_values:
+        loan.status = "Manual Review"
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Decision must be approve, reject, or manual review"
+        )
+
+    loan.approved_by = current_user.employee_code
+    loan.approved_by_name = current_user.name
+    loan.approved_at = datetime.utcnow()
+    loan.manager_decision_reason = reason
+
+    create_audit(
+        db=db,
+        action=f"Loan {loan.status}",
+        loan_code=loan.loan_code,
+        performed_by=current_user.employee_code,
+        performed_by_name=current_user.name,
+        role=current_user.role,
+        details=f"{current_user.name} marked loan {loan.loan_code} as {loan.status}. Reason: {reason}",
+    )
+
+    db.commit()
+    db.refresh(loan)
+
+    return serialize_loan(loan, db)
+
+
 # =========================================================
 # DASHBOARDS
 # =========================================================

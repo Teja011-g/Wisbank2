@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   BadgeCheck,
   Ban,
@@ -31,6 +31,13 @@ function ManagerApproval() {
     risk: "all"
   });
 
+  const [pagination, setPagination] = useState({
+    page: 1,
+    limit: 10,
+    total: 0,
+    total_pages: 0
+  });
+
   function showToast(message, type = "success") {
     setToast({ message, type });
 
@@ -39,16 +46,34 @@ function ManagerApproval() {
     }, 3000);
   }
 
-  async function loadLoans() {
+  function buildApiFilters(nextPage) {
+    return {
+      page: nextPage,
+      limit: pagination.limit,
+      search: filters.search.trim() || undefined,
+      amount: filters.amount !== "all" ? filters.amount : undefined,
+      risk: filters.risk !== "all" ? filters.risk : undefined
+    };
+  }
+
+  async function loadLoans(nextPage = pagination.page) {
     if (!currentUser?.employee_code) return;
 
     try {
       setLoading(true);
 
-      const response = await getManagerLoans(currentUser.employee_code);
-      const loanList = response.data || [];
+      const response = await getManagerLoans(buildApiFilters(nextPage));
+      const responseData = response.data || {};
+      const loanList = responseData.items || [];
 
       setLoans(loanList);
+
+      setPagination({
+        page: responseData.page || nextPage,
+        limit: responseData.limit || pagination.limit,
+        total: responseData.total || 0,
+        total_pages: responseData.total_pages || 0
+      });
 
       if (loanList.length > 0) {
         const existingSelected = loanList.find(
@@ -70,49 +95,20 @@ function ManagerApproval() {
   }
 
   useEffect(() => {
-    loadLoans();
-  }, [currentUser]);
+    loadLoans(1);
+  }, [currentUser, filters]);
 
   function updateFilter(name, value) {
     setFilters((prev) => ({
       ...prev,
       [name]: value
     }));
+
+    setPagination((prev) => ({
+      ...prev,
+      page: 1
+    }));
   }
-
-  const filteredLoans = useMemo(() => {
-    return loans
-      .filter((loan) => {
-        const searchText = `
-          ${loan.customer_name}
-          ${loan.customer_username}
-          ${loan.customer_code}
-          ${loan.loan_code}
-          ${loan.loan_type}
-        `.toLowerCase();
-
-        if (!searchText.includes(filters.search.toLowerCase())) {
-          return false;
-        }
-
-        if (filters.amount === "below5" && Number(loan.loan_amount) >= 500000) {
-          return false;
-        }
-
-        if (filters.amount === "above5" && Number(loan.loan_amount) < 500000) {
-          return false;
-        }
-
-        const riskLevel = loan.risk_report?.risk_level || "";
-
-        if (filters.risk !== "all" && riskLevel !== filters.risk) {
-          return false;
-        }
-
-        return true;
-      })
-      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-  }, [loans, filters]);
 
   function handleSelectLoan(loan) {
     setSelectedLoan(loan);
@@ -142,7 +138,7 @@ function ManagerApproval() {
     }
 
     try {
-      await managerDecision(loanCode, currentUser.employee_code, {
+      await managerDecision(loanCode, {
         decision,
         reason
       });
@@ -157,7 +153,7 @@ function ManagerApproval() {
 
       setDecisionReason("");
       setSelectedLoan(null);
-      loadLoans();
+      loadLoans(pagination.page);
     } catch (error) {
       showToast(
         error.response?.data?.detail || "Unable to update loan decision",
@@ -182,6 +178,18 @@ function ManagerApproval() {
     return Number(amount || 0).toLocaleString("en-IN");
   }
 
+  const lowRiskCount = loans.filter((loan) =>
+    loan.risk_report?.risk_level?.toLowerCase().includes("low")
+  ).length;
+
+  const mediumRiskCount = loans.filter((loan) =>
+    loan.risk_report?.risk_level?.toLowerCase().includes("medium")
+  ).length;
+
+  const highRiskCount = loans.filter((loan) =>
+    loan.risk_report?.risk_level?.toLowerCase().includes("high")
+  ).length;
+
   return (
     <div className="page-section manager-approval-page">
       {toast && (
@@ -201,7 +209,11 @@ function ManagerApproval() {
           </p>
         </div>
 
-        <button className="small-btn secondary" onClick={loadLoans}>
+        <button
+          className="small-btn secondary"
+          onClick={() => loadLoans(pagination.page)}
+          disabled={loading}
+        >
           <RefreshCw size={16} />
           Refresh
         </button>
@@ -210,44 +222,26 @@ function ManagerApproval() {
       <section className="stats-grid manager-approval-stats">
         <div className="stat-card">
           <span>Pending Approval</span>
-          <strong>{loans.length}</strong>
+          <strong>{pagination.total}</strong>
           <p>Loans waiting for manager decision</p>
         </div>
 
         <div className="stat-card">
           <span>Low Risk</span>
-          <strong>
-            {
-              loans.filter((loan) =>
-                loan.risk_report?.risk_level?.toLowerCase().includes("low")
-              ).length
-            }
-          </strong>
-          <p>Applications with safer risk score</p>
+          <strong>{lowRiskCount}</strong>
+          <p>Visible page applications with safer risk score</p>
         </div>
 
         <div className="stat-card">
           <span>Medium Risk</span>
-          <strong>
-            {
-              loans.filter((loan) =>
-                loan.risk_report?.risk_level?.toLowerCase().includes("medium")
-              ).length
-            }
-          </strong>
-          <p>Applications needing careful review</p>
+          <strong>{mediumRiskCount}</strong>
+          <p>Visible page applications needing careful review</p>
         </div>
 
         <div className="stat-card">
           <span>High Risk</span>
-          <strong>
-            {
-              loans.filter((loan) =>
-                loan.risk_report?.risk_level?.toLowerCase().includes("high")
-              ).length
-            }
-          </strong>
-          <p>Applications with higher rejection risk</p>
+          <strong>{highRiskCount}</strong>
+          <p>Visible page applications with higher rejection risk</p>
         </div>
       </section>
 
@@ -260,7 +254,7 @@ function ManagerApproval() {
             </div>
 
             <span className="manager-application-count">
-              {filteredLoans.length} applications
+              {pagination.total} applications
             </span>
           </div>
 
@@ -297,13 +291,13 @@ function ManagerApproval() {
           <div className="manager-applications-scroll-box">
             {loading ? (
               <div className="empty-state">Loading manager approvals...</div>
-            ) : filteredLoans.length === 0 ? (
+            ) : loans.length === 0 ? (
               <div className="empty-state">
                 No manager approval applications found
               </div>
             ) : (
               <div className="loan-card-list manager-application-row-list">
-                {filteredLoans.map((loan) => (
+                {loans.map((loan) => (
                   <button
                     key={loan.loan_code}
                     className={
@@ -344,6 +338,28 @@ function ManagerApproval() {
                 ))}
               </div>
             )}
+          </div>
+
+          <div className="pagination-row">
+            <button
+              className="small-btn secondary"
+              disabled={pagination.page <= 1 || loading}
+              onClick={() => loadLoans(pagination.page - 1)}
+            >
+              Previous
+            </button>
+
+            <span>
+              Page {pagination.page} of {pagination.total_pages || 1}
+            </span>
+
+            <button
+              className="small-btn secondary"
+              disabled={pagination.page >= pagination.total_pages || loading}
+              onClick={() => loadLoans(pagination.page + 1)}
+            >
+              Next
+            </button>
           </div>
         </div>
 
