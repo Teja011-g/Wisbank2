@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ClipboardList,
   RefreshCw,
@@ -52,6 +52,13 @@ function LoanOfficerQueue() {
     amount: "all"
   });
 
+  const [pagination, setPagination] = useState({
+    page: 1,
+    limit: 10,
+    total: 0,
+    total_pages: 0
+  });
+
   function showToast(message, type = "success") {
     setToast({ message, type });
 
@@ -60,21 +67,52 @@ function LoanOfficerQueue() {
     }, 3000);
   }
 
-  async function loadData() {
+  function isClaimedByMe(loan) {
+    return loan.assigned_loan_officer_code === currentUser?.employee_code;
+  }
+
+  function isUnclaimed(loan) {
+    return !loan.assigned_loan_officer_code;
+  }
+
+  function formatAmount(amount) {
+    return Number(amount || 0).toLocaleString("en-IN");
+  }
+
+  function buildApiFilters(nextPage) {
+    return {
+      page: nextPage,
+      limit: pagination.limit,
+      search: filters.search.trim() || undefined,
+      status: filters.status !== "all" ? filters.status : undefined,
+      assignment: filters.assignment !== "all" ? filters.assignment : undefined,
+      amount: filters.amount !== "all" ? filters.amount : undefined
+    };
+  }
+
+  async function loadData(nextPage = pagination.page) {
     if (!currentUser?.employee_code) return;
 
     try {
       setLoading(true);
 
       const [taskResponse, summaryResponse] = await Promise.all([
-        getLoanOfficerTasks(currentUser.employee_code),
+        getLoanOfficerTasks(buildApiFilters(nextPage)),
         getLoanOfficerSummary(currentUser.employee_code)
       ]);
 
-      const taskList = taskResponse.data || [];
+      const responseData = taskResponse.data || {};
+      const taskList = responseData.items || [];
 
       setLoans(taskList);
       setSummary(summaryResponse.data || null);
+
+      setPagination({
+        page: responseData.page || nextPage,
+        limit: responseData.limit || pagination.limit,
+        total: responseData.total || 0,
+        total_pages: responseData.total_pages || 0
+      });
 
       if (taskList.length > 0) {
         const oldSelected = taskList.find(
@@ -96,68 +134,20 @@ function LoanOfficerQueue() {
   }
 
   useEffect(() => {
-    loadData();
-  }, [currentUser]);
+    loadData(1);
+  }, [currentUser, filters]);
 
   function updateFilter(name, value) {
     setFilters((prev) => ({
       ...prev,
       [name]: value
     }));
+
+    setPagination((prev) => ({
+      ...prev,
+      page: 1
+    }));
   }
-
-  function isClaimedByMe(loan) {
-    return loan.assigned_loan_officer_code === currentUser?.employee_code;
-  }
-
-  function isUnclaimed(loan) {
-    return !loan.assigned_loan_officer_code;
-  }
-
-  function formatAmount(amount) {
-    return Number(amount || 0).toLocaleString("en-IN");
-  }
-
-  const filteredLoans = useMemo(() => {
-    return loans
-      .filter((loan) => {
-        const searchText = `
-          ${loan.customer_name}
-          ${loan.customer_username}
-          ${loan.customer_code}
-          ${loan.loan_code}
-          ${loan.loan_type}
-          ${loan.status}
-        `.toLowerCase();
-
-        if (!searchText.includes(filters.search.toLowerCase())) {
-          return false;
-        }
-
-        if (filters.status !== "all" && loan.status !== filters.status) {
-          return false;
-        }
-
-        if (filters.assignment === "available" && !isUnclaimed(loan)) {
-          return false;
-        }
-
-        if (filters.assignment === "mine" && !isClaimedByMe(loan)) {
-          return false;
-        }
-
-        if (filters.amount === "below5" && Number(loan.loan_amount) >= 500000) {
-          return false;
-        }
-
-        if (filters.amount === "above5" && Number(loan.loan_amount) < 500000) {
-          return false;
-        }
-
-        return true;
-      })
-      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-  }, [loans, filters, currentUser]);
 
   const chartData = summary?.chart || [];
   const visibleChartData = chartData.filter((item) => Number(item.value) > 0);
@@ -180,14 +170,11 @@ function LoanOfficerQueue() {
 
   async function handleClaim(loanCode) {
     try {
-      const response = await claimLoanOfficerTask(
-        loanCode,
-        currentUser.employee_code
-      );
+      const response = await claimLoanOfficerTask(loanCode);
 
       showToast("Loan claimed successfully");
       setSelectedLoan(response.data);
-      loadData();
+      loadData(pagination.page);
     } catch (error) {
       showToast(
         error.response?.data?.detail || "Unable to claim loan",
@@ -198,11 +185,11 @@ function LoanOfficerQueue() {
 
   async function handleVerify(loanCode) {
     try {
-      const response = await verifyLoan(loanCode, currentUser.employee_code);
+      const response = await verifyLoan(loanCode);
 
       showToast("Loan verified successfully");
       setSelectedLoan(response.data);
-      loadData();
+      loadData(pagination.page);
     } catch (error) {
       showToast(
         error.response?.data?.detail || "Unable to verify loan",
@@ -213,11 +200,11 @@ function LoanOfficerQueue() {
 
   async function handleForward(loanCode) {
     try {
-      await forwardToRisk(loanCode, currentUser.employee_code);
+      await forwardToRisk(loanCode);
 
       showToast("Loan forwarded to risk team");
       setSelectedLoan(null);
-      loadData();
+      loadData(pagination.page);
     } catch (error) {
       showToast(
         error.response?.data?.detail || "Unable to forward loan",
@@ -244,7 +231,11 @@ function LoanOfficerQueue() {
           </p>
         </div>
 
-        <button className="small-btn secondary" onClick={loadData}>
+        <button
+          className="small-btn secondary"
+          onClick={() => loadData(pagination.page)}
+          disabled={loading}
+        >
           <RefreshCw size={16} />
           Refresh
         </button>
@@ -336,7 +327,7 @@ function LoanOfficerQueue() {
             </div>
 
             <span className="loan-officer-application-count">
-              {filteredLoans.length} applications
+              {pagination.total} applications
             </span>
           </div>
 
@@ -381,11 +372,11 @@ function LoanOfficerQueue() {
           <div className="loan-officer-applications-scroll-box">
             {loading ? (
               <div className="empty-state">Loading applications...</div>
-            ) : filteredLoans.length === 0 ? (
+            ) : loans.length === 0 ? (
               <div className="empty-state">No matching applications</div>
             ) : (
               <div className="loan-card-list loan-officer-application-row-list">
-                {filteredLoans.map((loan) => (
+                {loans.map((loan) => (
                   <button
                     key={loan.loan_code}
                     className={
@@ -423,6 +414,30 @@ function LoanOfficerQueue() {
                 ))}
               </div>
             )}
+          </div>
+
+          <div className="pagination-row">
+            <button
+              className="small-btn secondary"
+              disabled={pagination.page <= 1 || loading}
+              onClick={() => loadData(pagination.page - 1)}
+            >
+              Previous
+            </button>
+
+            <span>
+              Page {pagination.page} of {pagination.total_pages || 1}
+            </span>
+
+            <button
+              className="small-btn secondary"
+              disabled={
+                pagination.page >= pagination.total_pages || loading
+              }
+              onClick={() => loadData(pagination.page + 1)}
+            >
+              Next
+            </button>
           </div>
         </div>
 
