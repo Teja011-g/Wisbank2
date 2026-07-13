@@ -1,11 +1,14 @@
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import or_, text
+from jose import jwt, JWTError
 from datetime import datetime, timedelta
 from typing import Optional
 import hashlib
+import os
 import math
 import random
 
@@ -22,6 +25,15 @@ app = FastAPI(title="WiseBank Backend")
 Base.metadata.create_all(bind=engine)
 
 DEFAULT_EMPLOYEE_PASSWORD = "1234"
+
+JWT_SECRET_KEY = os.getenv(
+    "JWT_SECRET_KEY",
+    "dev_secret_change_this_before_production"
+)
+JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
 
 
 def ensure_extra_columns():
@@ -266,6 +278,165 @@ def hash_password(password: str):
 
 def verify_password(plain_password: str, hashed_password: str):
     return hash_password(plain_password) == hashed_password
+
+
+def authenticate_user(login_id: str, password: str, db: Session):
+    raw_login_id = login_id.strip()
+    normalized_login_id = raw_login_id.lower()
+    clean_password = password.strip()
+
+    if not raw_login_id or not clean_password:
+        raise HTTPException(
+            status_code=400,
+            detail="Username/Bank ID and password are required"
+        )
+
+    user = db.query(User).filter(
+        or_(
+            User.username == normalized_login_id,
+            User.username == raw_login_id,
+            User.bank_id == raw_login_id,
+            User.bank_id == raw_login_id.upper(),
+            User.employee_code == raw_login_id,
+            User.customer_code == raw_login_id,
+            User.user_code == raw_login_id,
+        )
+    ).first()
+
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    if user.status != "Active":
+        raise HTTPException(status_code=403, detail="User account is inactive")
+
+    password_valid = False
+
+    # New users: hashed password
+    if verify_password(clean_password, user.password):
+        password_valid = True
+
+    # Old users/seed users: plain text password migration support
+    elif user.password == clean_password:
+        password_valid = True
+        user.password = hash_password(clean_password)
+        db.commit()
+        db.refresh(user)
+
+    # Development fallback for old employee default password migration
+    elif clean_password == DEFAULT_EMPLOYEE_PASSWORD and user.must_change_password == "Yes":
+        password_valid = True
+        user.password = hash_password(DEFAULT_EMPLOYEE_PASSWORD)
+        db.commit()
+        db.refresh(user)
+
+    if not password_valid:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    return user
+
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
+    token_data = data.copy()
+    expire = datetime.utcnow() + (
+        expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    )
+    token_data.update({"exp": expire})
+
+    return jwt.encode(
+        token_data,
+        JWT_SECRET_KEY,
+        algorithm=JWT_ALGORITHM
+    )
+
+
+def build_login_response(user: User):
+    user_data = serialize_user(user)
+
+    access_token = create_access_token(
+        data={
+            "user_code": user.user_code,
+            "role": user.role,
+            "employee_code": user.employee_code,
+            "customer_code": user.customer_code,
+            "branch_code": user.branch_code,
+        }
+    )
+
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user": user_data
+    }
+
+
+def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    db: Session = Depends(get_db)
+):
+    try:
+        payload = jwt.decode(
+            token,
+            JWT_SECRET_KEY,
+            algorithms=[JWT_ALGORITHM]
+        )
+        user_code = payload.get("user_code")
+
+        if not user_code:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid authentication token"
+            )
+
+    except JWTError:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired authentication token"
+        )
+
+    user = db.query(User).filter(User.user_code == user_code).first()
+
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found")
+
+    if user.status != "Active":
+        raise HTTPException(status_code=403, detail="User account is inactive")
+
+    return user
+
+
+def require_roles(allowed_roles: list[str]):
+    def role_checker(current_user: User = Depends(get_current_user)):
+        if current_user.role not in allowed_roles:
+            raise HTTPException(
+                status_code=403,
+                detail="You are not allowed to perform this action"
+            )
+
+        return current_user
+
+    return role_checker
+
+
+def paginate_query(query, page: int, limit: int):
+    page = max(page, 1)
+    limit = min(max(limit, 1), 100)
+
+    total = query.count()
+    total_pages = math.ceil(total / limit) if total else 0
+
+    items = (
+        query
+        .offset((page - 1) * limit)
+        .limit(limit)
+        .all()
+    )
+
+    return items, {
+        "page": page,
+        "limit": limit,
+        "total": total,
+        "total_pages": total_pages,
+    }
 
 
 def validate_strong_password(password: str):
@@ -661,55 +832,24 @@ def register_customer(data: CustomerRegisterInput, db: Session = Depends(get_db)
 
 @app.post("/auth/login")
 def login(data: LoginInput, db: Session = Depends(get_db)):
-    raw_login_id = data.login_id.strip()
-    login_id = raw_login_id.lower()
-    password = data.password.strip()
+    """JSON login used by the React frontend."""
+    user = authenticate_user(data.login_id, data.password, db)
+    return build_login_response(user)
 
-    if not raw_login_id or not password:
-        raise HTTPException(status_code=400, detail="Username/Bank ID and password are required")
 
-    user = db.query(User).filter(
-        or_(
-            User.username == login_id,
-            User.username == raw_login_id,
-            User.bank_id == raw_login_id,
-            User.bank_id == raw_login_id.upper(),
-            User.employee_code == raw_login_id,
-            User.customer_code == raw_login_id,
-            User.user_code == raw_login_id,
-        )
-    ).first()
+@app.post("/auth/token")
+def swagger_login(
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: Session = Depends(get_db)
+):
+    """Form login used by Swagger Authorize button."""
+    user = authenticate_user(form_data.username, form_data.password, db)
+    return build_login_response(user)
 
-    if not user:
-        raise HTTPException(status_code=401, detail="Invalid username or password")
 
-    if user.status != "Active":
-        raise HTTPException(status_code=403, detail="User account is inactive")
-
-    password_valid = False
-
-    # New users: hashed password
-    if verify_password(password, user.password):
-        password_valid = True
-
-    # Old users/seed users: plain text password migration support
-    elif user.password == password:
-        password_valid = True
-        user.password = hash_password(password)
-        db.commit()
-        db.refresh(user)
-
-    # Development fallback for old employee default password migration
-    elif password == DEFAULT_EMPLOYEE_PASSWORD and user.must_change_password == "Yes":
-        password_valid = True
-        user.password = hash_password(DEFAULT_EMPLOYEE_PASSWORD)
-        db.commit()
-        db.refresh(user)
-
-    if not password_valid:
-        raise HTTPException(status_code=401, detail="Invalid username or password")
-
-    return serialize_user(user)
+@app.get("/auth/me")
+def get_logged_in_user(current_user: User = Depends(get_current_user)):
+    return serialize_user(current_user)
 
 @app.post("/auth/send-password-code")
 def send_password_code(data: SendPasswordCodeInput, db: Session = Depends(get_db)):
@@ -1504,6 +1644,180 @@ def forward_to_risk(
 
 
 # =========================================================
+# LOAN OFFICER - JWT + BACKEND FILTERING/PAGINATION
+# =========================================================
+
+@app.get("/api/v1/loans/loan-officer")
+def get_loan_officer_queue_v1(
+    page: int = Query(1, ge=1),
+    limit: int = Query(10, ge=1, le=100),
+    status: Optional[str] = Query(None),
+    assignment: Optional[str] = Query(None),
+    amount: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    current_user: User = Depends(require_roles(["LOAN_OFFICER"])),
+    db: Session = Depends(get_db)
+):
+    query = db.query(Loan).filter(
+        Loan.branch_code == current_user.branch_code,
+        Loan.status.in_(["Submitted", "Verified"]),
+        or_(
+            Loan.assigned_loan_officer_code == None,
+            Loan.assigned_loan_officer_code == current_user.employee_code,
+        )
+    )
+
+    if status and status != "all":
+        query = query.filter(Loan.status == status)
+
+    if assignment == "available":
+        query = query.filter(Loan.assigned_loan_officer_code == None)
+
+    if assignment == "mine":
+        query = query.filter(
+            Loan.assigned_loan_officer_code == current_user.employee_code
+        )
+
+    if amount == "below5":
+        query = query.filter(Loan.loan_amount < 500000)
+
+    if amount == "above5":
+        query = query.filter(Loan.loan_amount >= 500000)
+
+    if search and search.strip():
+        search_value = f"%{search.strip()}%"
+
+        query = query.filter(
+            or_(
+                Loan.customer_name.ilike(search_value),
+                Loan.customer_username.ilike(search_value),
+                Loan.customer_code.ilike(search_value),
+                Loan.loan_code.ilike(search_value),
+                Loan.loan_type.ilike(search_value),
+                Loan.status.ilike(search_value),
+            )
+        )
+
+    query = query.order_by(Loan.created_at.desc())
+
+    loans, pagination = paginate_query(query, page, limit)
+
+    return {
+        "items": [serialize_loan(loan, db) for loan in loans],
+        **pagination
+    }
+
+
+@app.put("/api/v1/loans/{loan_code}/claim-loan-officer")
+def claim_loan_officer_task_v1(
+    loan_code: str,
+    current_user: User = Depends(require_roles(["LOAN_OFFICER"])),
+    db: Session = Depends(get_db)
+):
+    loan = db.query(Loan).filter(Loan.loan_code == loan_code).first()
+
+    if not loan:
+        raise HTTPException(status_code=404, detail="Loan not found")
+
+    if loan.branch_code != current_user.branch_code:
+        raise HTTPException(status_code=403, detail="Cannot claim another branch loan")
+
+    if loan.assigned_loan_officer_code and loan.assigned_loan_officer_code != current_user.employee_code:
+        raise HTTPException(status_code=400, detail="Loan already claimed by another officer")
+
+    loan.assigned_loan_officer_code = current_user.employee_code
+    loan.assigned_loan_officer_name = current_user.name
+
+    create_audit(
+        db=db,
+        action="Loan Claimed",
+        loan_code=loan.loan_code,
+        performed_by=current_user.employee_code,
+        performed_by_name=current_user.name,
+        role=current_user.role,
+        details=f"{current_user.name} claimed loan {loan.loan_code}",
+    )
+
+    db.commit()
+    db.refresh(loan)
+
+    return serialize_loan(loan, db)
+
+
+@app.put("/api/v1/loans/{loan_code}/verify")
+def verify_loan_v1(
+    loan_code: str,
+    current_user: User = Depends(require_roles(["LOAN_OFFICER"])),
+    db: Session = Depends(get_db)
+):
+    loan = db.query(Loan).filter(Loan.loan_code == loan_code).first()
+
+    if not loan:
+        raise HTTPException(status_code=404, detail="Loan not found")
+
+    if loan.assigned_loan_officer_code != current_user.employee_code:
+        raise HTTPException(status_code=403, detail="You must claim this loan first")
+
+    if loan.status != "Submitted":
+        raise HTTPException(status_code=400, detail="Only submitted loans can be verified")
+
+    loan.status = "Verified"
+    loan.verified_by = current_user.employee_code
+    loan.verified_by_name = current_user.name
+    loan.verified_at = datetime.utcnow()
+
+    create_audit(
+        db=db,
+        action="Loan Verified",
+        loan_code=loan.loan_code,
+        performed_by=current_user.employee_code,
+        performed_by_name=current_user.name,
+        role=current_user.role,
+        details=f"{current_user.name} verified loan {loan.loan_code}",
+    )
+
+    db.commit()
+    db.refresh(loan)
+
+    return serialize_loan(loan, db)
+
+
+@app.put("/api/v1/loans/{loan_code}/forward-to-risk")
+def forward_to_risk_v1(
+    loan_code: str,
+    current_user: User = Depends(require_roles(["LOAN_OFFICER"])),
+    db: Session = Depends(get_db)
+):
+    loan = db.query(Loan).filter(Loan.loan_code == loan_code).first()
+
+    if not loan:
+        raise HTTPException(status_code=404, detail="Loan not found")
+
+    if loan.assigned_loan_officer_code != current_user.employee_code:
+        raise HTTPException(status_code=403, detail="You must claim this loan first")
+
+    if loan.status != "Verified":
+        raise HTTPException(status_code=400, detail="Only verified loans can be forwarded to risk")
+
+    loan.status = "Risk Pending"
+
+    create_audit(
+        db=db,
+        action="Forwarded to Risk",
+        loan_code=loan.loan_code,
+        performed_by=current_user.employee_code,
+        performed_by_name=current_user.name,
+        role=current_user.role,
+        details=f"{current_user.name} forwarded loan {loan.loan_code} to risk review",
+    )
+
+    db.commit()
+    db.refresh(loan)
+
+    return serialize_loan(loan, db)
+
+
+# =========================================================
 # RISK OFFICER
 # =========================================================
 
@@ -1827,6 +2141,342 @@ def manager_decision(
         performed_by_name=manager.name,
         role=manager.role,
         details=f"{manager.name} marked loan {loan.loan_code} as {loan.status}. Reason: {reason}",
+    )
+
+    db.commit()
+    db.refresh(loan)
+
+    return serialize_loan(loan, db)
+
+
+
+
+# =========================================================
+# RISK OFFICER - JWT + BACKEND FILTERING/PAGINATION
+# =========================================================
+
+@app.get("/api/v1/loans/risk-officer")
+def get_risk_officer_queue_v1(
+    page: int = Query(1, ge=1),
+    limit: int = Query(10, ge=1, le=100),
+    status: Optional[str] = Query(None),
+    assignment: Optional[str] = Query(None),
+    amount: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    current_user: User = Depends(require_roles(["RISK_OFFICER"])),
+    db: Session = Depends(get_db)
+):
+    query = db.query(Loan).filter(
+        Loan.branch_code == current_user.branch_code,
+        Loan.status.in_(["Risk Pending", "Risk Completed"]),
+        or_(
+            Loan.assigned_risk_officer_code == None,
+            Loan.assigned_risk_officer_code == current_user.employee_code,
+        )
+    )
+
+    if status and status != "all":
+        query = query.filter(Loan.status == status)
+
+    if assignment == "available":
+        query = query.filter(Loan.assigned_risk_officer_code == None)
+
+    if assignment == "mine":
+        query = query.filter(
+            Loan.assigned_risk_officer_code == current_user.employee_code
+        )
+
+    if amount == "below5":
+        query = query.filter(Loan.loan_amount < 500000)
+
+    if amount == "above5":
+        query = query.filter(Loan.loan_amount >= 500000)
+
+    if search and search.strip():
+        search_value = f"%{search.strip()}%"
+
+        query = query.filter(
+            or_(
+                Loan.customer_name.ilike(search_value),
+                Loan.customer_username.ilike(search_value),
+                Loan.customer_code.ilike(search_value),
+                Loan.loan_code.ilike(search_value),
+                Loan.loan_type.ilike(search_value),
+                Loan.status.ilike(search_value),
+            )
+        )
+
+    query = query.order_by(Loan.created_at.desc())
+
+    loans, pagination = paginate_query(query, page, limit)
+
+    return {
+        "items": [serialize_loan(loan, db) for loan in loans],
+        **pagination
+    }
+
+
+@app.put("/api/v1/loans/{loan_code}/claim-risk-officer")
+def claim_risk_officer_task_v1(
+    loan_code: str,
+    current_user: User = Depends(require_roles(["RISK_OFFICER"])),
+    db: Session = Depends(get_db)
+):
+    loan = db.query(Loan).filter(Loan.loan_code == loan_code).first()
+
+    if not loan:
+        raise HTTPException(status_code=404, detail="Loan not found")
+
+    if loan.branch_code != current_user.branch_code:
+        raise HTTPException(status_code=403, detail="Cannot claim another branch loan")
+
+    if loan.assigned_risk_officer_code and loan.assigned_risk_officer_code != current_user.employee_code:
+        raise HTTPException(status_code=400, detail="Risk review already claimed by another officer")
+
+    loan.assigned_risk_officer_code = current_user.employee_code
+    loan.assigned_risk_officer_name = current_user.name
+
+    create_audit(
+        db=db,
+        action="Risk Review Claimed",
+        loan_code=loan.loan_code,
+        performed_by=current_user.employee_code,
+        performed_by_name=current_user.name,
+        role=current_user.role,
+        details=f"{current_user.name} claimed risk review for loan {loan.loan_code}",
+    )
+
+    db.commit()
+    db.refresh(loan)
+
+    return serialize_loan(loan, db)
+
+
+@app.post("/api/v1/loans/{loan_code}/predict-risk")
+def predict_risk_v1(
+    loan_code: str,
+    data: RiskPredictionInput,
+    current_user: User = Depends(require_roles(["RISK_OFFICER"])),
+    db: Session = Depends(get_db)
+):
+    loan = db.query(Loan).filter(Loan.loan_code == loan_code).first()
+
+    if not loan:
+        raise HTTPException(status_code=404, detail="Loan not found")
+
+    if loan.branch_code != current_user.branch_code:
+        raise HTTPException(status_code=403, detail="Cannot review another branch loan")
+
+    if loan.assigned_risk_officer_code != current_user.employee_code:
+        raise HTTPException(status_code=403, detail="You must claim this risk review first")
+
+    if loan.status != "Risk Pending":
+        raise HTTPException(status_code=400, detail="Only risk pending loans can be predicted")
+
+    result = calculate_risk(data)
+
+    report = RiskReport(
+        loan_code=loan.loan_code,
+        prediction_status=result["prediction_status"],
+        approved_probability=result["approved_probability"],
+        rejected_probability=result["rejected_probability"],
+        suggested_status=result["suggested_status"],
+        total_assets_value=result["total_assets_value"],
+        loan_to_income_ratio=result["loan_to_income_ratio"],
+        loan_to_assets_ratio=result["loan_to_assets_ratio"],
+        asset_to_income_ratio=result["asset_to_income_ratio"],
+        risk_score=result["risk_score"],
+        risk_level=result["risk_level"],
+        risk_reasons=result["risk_reasons"],
+        created_by=current_user.employee_code,
+        created_by_name=current_user.name,
+        created_at=datetime.utcnow(),
+    )
+
+    db.add(report)
+
+    loan.status = "Risk Completed"
+    loan.risk_reviewed_by = current_user.employee_code
+    loan.risk_reviewed_by_name = current_user.name
+    loan.risk_reviewed_at = datetime.utcnow()
+
+    create_audit(
+        db=db,
+        action="Risk Report Generated",
+        loan_code=loan.loan_code,
+        performed_by=current_user.employee_code,
+        performed_by_name=current_user.name,
+        role=current_user.role,
+        details=f"{current_user.name} generated risk report for loan {loan.loan_code}",
+    )
+
+    db.commit()
+    db.refresh(loan)
+
+    return serialize_loan(loan, db)
+
+
+@app.put("/api/v1/loans/{loan_code}/forward-to-manager")
+def forward_to_manager_v1(
+    loan_code: str,
+    current_user: User = Depends(require_roles(["RISK_OFFICER"])),
+    db: Session = Depends(get_db)
+):
+    loan = db.query(Loan).filter(Loan.loan_code == loan_code).first()
+
+    if not loan:
+        raise HTTPException(status_code=404, detail="Loan not found")
+
+    if loan.branch_code != current_user.branch_code:
+        raise HTTPException(status_code=403, detail="Cannot forward another branch loan")
+
+    if loan.assigned_risk_officer_code != current_user.employee_code:
+        raise HTTPException(status_code=403, detail="You must claim this risk review first")
+
+    if loan.status != "Risk Completed":
+        raise HTTPException(status_code=400, detail="Only completed risk reports can be forwarded")
+
+    latest_report = get_latest_risk_report(db, loan.loan_code)
+
+    if not latest_report:
+        raise HTTPException(status_code=400, detail="Generate risk report before forwarding to manager")
+
+    loan.status = "Manager Review"
+
+    create_audit(
+        db=db,
+        action="Forwarded to Manager",
+        loan_code=loan.loan_code,
+        performed_by=current_user.employee_code,
+        performed_by_name=current_user.name,
+        role=current_user.role,
+        details=f"{current_user.name} forwarded loan {loan.loan_code} to manager",
+    )
+
+    db.commit()
+    db.refresh(loan)
+
+    return serialize_loan(loan, db)
+
+
+# =========================================================
+# MANAGER - JWT + BACKEND FILTERING/PAGINATION
+# =========================================================
+
+@app.get("/api/v1/loans/manager")
+def get_manager_loans_v1(
+    page: int = Query(1, ge=1),
+    limit: int = Query(10, ge=1, le=100),
+    amount: Optional[str] = Query(None),
+    risk: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    current_user: User = Depends(require_roles(["BANK_MANAGER"])),
+    db: Session = Depends(get_db)
+):
+    query = db.query(Loan).filter(
+        Loan.branch_code == current_user.branch_code,
+        Loan.status == "Manager Review",
+    )
+
+    if amount == "below5":
+        query = query.filter(Loan.loan_amount < 500000)
+
+    if amount == "above5":
+        query = query.filter(Loan.loan_amount >= 500000)
+
+    if risk and risk != "all":
+        risk_loan_codes = (
+            db.query(RiskReport.loan_code)
+            .filter(RiskReport.risk_level == risk)
+            .subquery()
+        )
+        query = query.filter(Loan.loan_code.in_(risk_loan_codes))
+
+    if search and search.strip():
+        search_value = f"%{search.strip()}%"
+
+        query = query.filter(
+            or_(
+                Loan.customer_name.ilike(search_value),
+                Loan.customer_username.ilike(search_value),
+                Loan.customer_code.ilike(search_value),
+                Loan.loan_code.ilike(search_value),
+                Loan.loan_type.ilike(search_value),
+            )
+        )
+
+    query = query.order_by(Loan.created_at.desc())
+
+    loans, pagination = paginate_query(query, page, limit)
+
+    return {
+        "items": [serialize_loan(loan, db) for loan in loans],
+        **pagination
+    }
+
+
+@app.put("/api/v1/loans/{loan_code}/manager-decision")
+def manager_decision_v1(
+    loan_code: str,
+    data: ManagerDecision,
+    current_user: User = Depends(require_roles(["BANK_MANAGER"])),
+    db: Session = Depends(get_db)
+):
+    loan = db.query(Loan).filter(Loan.loan_code == loan_code).first()
+
+    if not loan:
+        raise HTTPException(status_code=404, detail="Loan not found")
+
+    if loan.branch_code != current_user.branch_code:
+        raise HTTPException(
+            status_code=403,
+            detail="You cannot decide another branch loan"
+        )
+
+    if loan.status != "Manager Review":
+        raise HTTPException(
+            status_code=400,
+            detail="Only manager review loans can receive a manager decision"
+        )
+
+    decision = data.decision.strip().lower()
+    reason = (data.reason or "").strip()
+
+    if len(reason) < 10:
+        raise HTTPException(
+            status_code=400,
+            detail="Decision justification is required and must be at least 10 characters"
+        )
+
+    approve_values = ["approve", "approved", "accept", "accepted"]
+    reject_values = ["reject", "rejected", "decline", "declined"]
+    manual_review_values = ["manual_review", "manual review", "review"]
+
+    if decision in approve_values:
+        loan.status = "Approved"
+    elif decision in reject_values:
+        loan.status = "Rejected"
+    elif decision in manual_review_values:
+        loan.status = "Manual Review"
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Decision must be approve, reject, or manual review"
+        )
+
+    loan.approved_by = current_user.employee_code
+    loan.approved_by_name = current_user.name
+    loan.approved_at = datetime.utcnow()
+    loan.manager_decision_reason = reason
+
+    create_audit(
+        db=db,
+        action=f"Loan {loan.status}",
+        loan_code=loan.loan_code,
+        performed_by=current_user.employee_code,
+        performed_by_name=current_user.name,
+        role=current_user.role,
+        details=f"{current_user.name} marked loan {loan.loan_code} as {loan.status}. Reason: {reason}",
     )
 
     db.commit()

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ClipboardList,
   RefreshCw,
@@ -53,6 +53,13 @@ function RiskOfficerReview() {
     amount: "all"
   });
 
+  const [pagination, setPagination] = useState({
+    page: 1,
+    limit: 10,
+    total: 0,
+    total_pages: 0
+  });
+
   const [formData, setFormData] = useState({
     no_of_dependents: 0,
     education: "Graduate",
@@ -94,21 +101,54 @@ function RiskOfficerReview() {
     }));
   }
 
-  async function loadData() {
+  function isClaimedByMe(loan) {
+    if (!loan) return false;
+    return loan.assigned_risk_officer_code === currentUser?.employee_code;
+  }
+
+  function isUnclaimed(loan) {
+    if (!loan) return false;
+    return !loan.assigned_risk_officer_code;
+  }
+
+  function formatAmount(amount) {
+    return Number(amount || 0).toLocaleString("en-IN");
+  }
+
+  function buildApiFilters(nextPage) {
+    return {
+      page: nextPage,
+      limit: pagination.limit,
+      search: filters.search.trim() || undefined,
+      status: filters.status !== "all" ? filters.status : undefined,
+      assignment: filters.assignment !== "all" ? filters.assignment : undefined,
+      amount: filters.amount !== "all" ? filters.amount : undefined
+    };
+  }
+
+  async function loadData(nextPage = pagination.page) {
     if (!currentUser?.employee_code) return;
 
     try {
       setLoading(true);
 
       const [taskResponse, summaryResponse] = await Promise.all([
-        getRiskTasks(currentUser.employee_code),
+        getRiskTasks(buildApiFilters(nextPage)),
         getRiskOfficerSummary(currentUser.employee_code)
       ]);
 
-      const taskList = taskResponse.data || [];
+      const responseData = taskResponse.data || {};
+      const taskList = responseData.items || [];
 
       setLoans(taskList);
       setSummary(summaryResponse.data || null);
+
+      setPagination({
+        page: responseData.page || nextPage,
+        limit: responseData.limit || pagination.limit,
+        total: responseData.total || 0,
+        total_pages: responseData.total_pages || 0
+      });
 
       if (taskList.length > 0) {
         const oldSelected =
@@ -131,70 +171,20 @@ function RiskOfficerReview() {
   }
 
   useEffect(() => {
-    loadData();
-  }, [currentUser]);
+    loadData(1);
+  }, [currentUser, filters]);
 
   function updateFilter(name, value) {
     setFilters((prev) => ({
       ...prev,
       [name]: value
     }));
+
+    setPagination((prev) => ({
+      ...prev,
+      page: 1
+    }));
   }
-
-  function isClaimedByMe(loan) {
-    if (!loan) return false;
-    return loan.assigned_risk_officer_code === currentUser?.employee_code;
-  }
-
-  function isUnclaimed(loan) {
-    if (!loan) return false;
-    return !loan.assigned_risk_officer_code;
-  }
-
-  function formatAmount(amount) {
-    return Number(amount || 0).toLocaleString("en-IN");
-  }
-
-  const filteredLoans = useMemo(() => {
-    return loans
-      .filter((loan) => {
-        const searchText = `
-          ${loan.customer_name}
-          ${loan.customer_username}
-          ${loan.customer_code}
-          ${loan.loan_code}
-          ${loan.loan_type}
-          ${loan.status}
-        `.toLowerCase();
-
-        if (!searchText.includes(filters.search.toLowerCase())) {
-          return false;
-        }
-
-        if (filters.status !== "all" && loan.status !== filters.status) {
-          return false;
-        }
-
-        if (filters.assignment === "available" && !isUnclaimed(loan)) {
-          return false;
-        }
-
-        if (filters.assignment === "mine" && !isClaimedByMe(loan)) {
-          return false;
-        }
-
-        if (filters.amount === "below5" && Number(loan.loan_amount) >= 500000) {
-          return false;
-        }
-
-        if (filters.amount === "above5" && Number(loan.loan_amount) < 500000) {
-          return false;
-        }
-
-        return true;
-      })
-      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-  }, [loans, filters, currentUser]);
 
   const chartData = summary?.chart || [];
   const visibleChartData = chartData.filter((item) => Number(item.value) > 0);
@@ -236,21 +226,12 @@ function RiskOfficerReview() {
 
   async function handleClaim(loanCode) {
     try {
-      const response = await claimRiskOfficerTask(
-        loanCode,
-        currentUser.employee_code
-      );
+      const response = await claimRiskOfficerTask(loanCode);
 
       showToast("Risk review claimed successfully");
       setSelectedLoan(response.data);
-
-      setLoans((prev) =>
-        prev.map((loan) =>
-          loan.loan_code === response.data.loan_code ? response.data : loan
-        )
-      );
-
-      await loadData();
+      syncFormWithLoan(response.data);
+      await loadData(pagination.page);
     } catch (error) {
       showToast(
         error.response?.data?.detail || "Unable to claim risk review",
@@ -289,24 +270,13 @@ function RiskOfficerReview() {
         bank_asset_value: Number(formData.bank_asset_value)
       };
 
-      const response = await predictRisk(
-        selectedLoan.loan_code,
-        currentUser.employee_code,
-        payload
-      );
-
+      const response = await predictRisk(selectedLoan.loan_code, payload);
       const updatedLoan = response.data;
 
       showToast("Risk report generated successfully");
       setSelectedLoan(updatedLoan);
-
-      setLoans((prev) =>
-        prev.map((loan) =>
-          loan.loan_code === updatedLoan.loan_code ? updatedLoan : loan
-        )
-      );
-
-      await loadData();
+      syncFormWithLoan(updatedLoan);
+      await loadData(pagination.page);
     } catch (error) {
       showToast(
         error.response?.data?.detail || "Risk prediction failed",
@@ -322,14 +292,12 @@ function RiskOfficerReview() {
     }
 
     try {
-      await forwardToManager(loanCode, currentUser.employee_code);
+      await forwardToManager(loanCode);
 
       showToast("Loan forwarded to manager");
       setSelectedLoan(null);
-      await loadData();
+      await loadData(pagination.page);
     } catch (error) {
-      console.log("Forward error:", error.response?.data);
-
       showToast(
         error.response?.data?.detail || "Unable to forward loan",
         "error"
@@ -355,7 +323,11 @@ function RiskOfficerReview() {
           </p>
         </div>
 
-        <button className="small-btn secondary" onClick={loadData}>
+        <button
+          className="small-btn secondary"
+          onClick={() => loadData(pagination.page)}
+          disabled={loading}
+        >
           <RefreshCw size={16} />
           Refresh
         </button>
@@ -447,7 +419,7 @@ function RiskOfficerReview() {
             </div>
 
             <span className="risk-application-count">
-              {filteredLoans.length} applications
+              {pagination.total} applications
             </span>
           </div>
 
@@ -493,11 +465,11 @@ function RiskOfficerReview() {
           <div className="risk-applications-scroll-box">
             {loading ? (
               <div className="empty-state">Loading risk applications...</div>
-            ) : filteredLoans.length === 0 ? (
+            ) : loans.length === 0 ? (
               <div className="empty-state">No matching risk applications</div>
             ) : (
               <div className="loan-card-list risk-application-row-list">
-                {filteredLoans.map((loan) => (
+                {loans.map((loan) => (
                   <button
                     key={loan.loan_code}
                     className={
@@ -531,6 +503,28 @@ function RiskOfficerReview() {
                 ))}
               </div>
             )}
+          </div>
+
+          <div className="pagination-row">
+            <button
+              className="small-btn secondary"
+              disabled={pagination.page <= 1 || loading}
+              onClick={() => loadData(pagination.page - 1)}
+            >
+              Previous
+            </button>
+
+            <span>
+              Page {pagination.page} of {pagination.total_pages || 1}
+            </span>
+
+            <button
+              className="small-btn secondary"
+              disabled={pagination.page >= pagination.total_pages || loading}
+              onClick={() => loadData(pagination.page + 1)}
+            >
+              Next
+            </button>
           </div>
         </div>
 

@@ -26,6 +26,10 @@ export const resetPasswordWithCode = (data) => {
   return api.post("/auth/reset-password-with-code", data);
 };
 
+export const getLoggedInUser = () => {
+  return api.get("/auth/me");
+};
+
 export const getProfile = (userCode) => {
   return api.get(`/profile/${userCode}`);
 };
@@ -98,58 +102,58 @@ export const getCustomerLoans = (customerCode) => {
   return api.get(`/loans/customer/${customerCode}`);
 };
 
-/* LOAN OFFICER */
+/* LOAN OFFICER - NEW PRODUCTION STYLE */
 
-export const getLoanOfficerTasks = (employeeCode) => {
-  return api.get(`/loans/loan-officer/${employeeCode}`);
+export const getLoanOfficerTasks = (params = {}) => {
+  return api.get("/api/v1/loans/loan-officer", { params });
 };
 
 export const getLoanOfficerSummary = (employeeCode) => {
   return api.get(`/loans/loan-officer/${employeeCode}/summary`);
 };
 
-export const claimLoanOfficerTask = (loanCode, employeeCode) => {
-  return api.put(`/loans/${loanCode}/claim-loan-officer/${employeeCode}`);
+export const claimLoanOfficerTask = (loanCode) => {
+  return api.put(`/api/v1/loans/${loanCode}/claim-loan-officer`);
 };
 
-export const verifyLoan = (loanCode, employeeCode) => {
-  return api.put(`/loans/${loanCode}/verify/${employeeCode}`);
+export const verifyLoan = (loanCode) => {
+  return api.put(`/api/v1/loans/${loanCode}/verify`);
 };
 
-export const forwardToRisk = (loanCode, employeeCode) => {
-  return api.put(`/loans/${loanCode}/forward-to-risk/${employeeCode}`);
+export const forwardToRisk = (loanCode) => {
+  return api.put(`/api/v1/loans/${loanCode}/forward-to-risk`);
 };
 
-/* RISK OFFICER */
+/* RISK OFFICER - NEW PRODUCTION STYLE */
 
-export const getRiskTasks = (employeeCode) => {
-  return api.get(`/loans/risk-officer/${employeeCode}`);
+export const getRiskTasks = (params = {}) => {
+  return api.get("/api/v1/loans/risk-officer", { params });
 };
 
 export const getRiskOfficerSummary = (employeeCode) => {
   return api.get(`/loans/risk-officer/${employeeCode}/summary`);
 };
 
-export const claimRiskOfficerTask = (loanCode, employeeCode) => {
-  return api.put(`/loans/${loanCode}/claim-risk-officer/${employeeCode}`);
+export const claimRiskOfficerTask = (loanCode) => {
+  return api.put(`/api/v1/loans/${loanCode}/claim-risk-officer`);
 };
 
-export const predictRisk = (loanCode, employeeCode, data) => {
-  return api.post(`/loans/${loanCode}/predict-risk/${employeeCode}`, data);
+export const predictRisk = (loanCode, data) => {
+  return api.post(`/api/v1/loans/${loanCode}/predict-risk`, data);
 };
 
-export const forwardToManager = (loanCode, employeeCode) => {
-  return api.put(`/loans/${loanCode}/forward-to-manager/${employeeCode}`);
+export const forwardToManager = (loanCode) => {
+  return api.put(`/api/v1/loans/${loanCode}/forward-to-manager`);
 };
 
-/* MANAGER */
+/* MANAGER - NEW PRODUCTION STYLE */
 
-export const getManagerLoans = (employeeCode) => {
-  return api.get(`/loans/manager/${employeeCode}`);
+export const getManagerLoans = (params = {}) => {
+  return api.get("/api/v1/loans/manager", { params });
 };
 
-export const managerDecision = (loanCode, employeeCode, data) => {
-  return api.put(`/loans/${loanCode}/manager-decision/${employeeCode}`, data);
+export const managerDecision = (loanCode, data) => {
+  return api.put(`/api/v1/loans/${loanCode}/manager-decision`, data);
 };
 
 /* REPORTS */

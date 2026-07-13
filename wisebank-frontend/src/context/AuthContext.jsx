@@ -11,6 +11,7 @@ export function AuthProvider({ children }) {
       return savedUser ? JSON.parse(savedUser) : null;
     } catch {
       localStorage.removeItem("wisebank_user");
+      localStorage.removeItem("wisebank_token");
       return null;
     }
   });
@@ -19,18 +20,26 @@ export function AuthProvider({ children }) {
     try {
       setCurrentUser(null);
       localStorage.removeItem("wisebank_user");
+      localStorage.removeItem("wisebank_token");
 
       const response = await loginUser({
         login_id: loginId.trim(),
         password: password.trim()
       });
 
-      const user = response.data;
+      const token = response.data.access_token;
+      const user = response.data.user;
 
-      console.log("LOGIN USER FROM BACKEND:", user);
+      if (!token || !user) {
+        return {
+          success: false,
+          message: "Invalid login response from server"
+        };
+      }
 
       setCurrentUser(user);
       localStorage.setItem("wisebank_user", JSON.stringify(user));
+      localStorage.setItem("wisebank_token", token);
 
       return {
         success: true,
@@ -39,6 +48,7 @@ export function AuthProvider({ children }) {
     } catch (error) {
       setCurrentUser(null);
       localStorage.removeItem("wisebank_user");
+      localStorage.removeItem("wisebank_token");
 
       return {
         success: false,
@@ -55,6 +65,7 @@ export function AuthProvider({ children }) {
   function logout() {
     setCurrentUser(null);
     localStorage.removeItem("wisebank_user");
+    localStorage.removeItem("wisebank_token");
   }
 
   return (
