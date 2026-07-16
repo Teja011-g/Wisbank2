@@ -11,8 +11,9 @@ import hashlib
 import os
 import math
 import random
+import time
 
-from database import SessionLocal, engine
+from database import engine, get_db, check_database_connection
 from models import Base, User, Branch, Loan, RiskReport, AuditLog, PasswordResetCode
 
 
@@ -74,6 +75,56 @@ def ensure_extra_columns():
 ensure_extra_columns()
 
 
+def ensure_performance_indexes():
+    """Creates database indexes used by production queue/list screens.
+
+    These indexes speed up WHERE filters such as branch_code, status,
+    customer_code, assigned employee code, and ORDER BY created_at.
+    They are safe to run repeatedly because every index uses IF NOT EXISTS.
+    """
+    index_statements = [
+        # Users: login, employee/admin filtering, branch filtering
+        "CREATE INDEX IF NOT EXISTS idx_users_username ON users (username)",
+        "CREATE INDEX IF NOT EXISTS idx_users_bank_id ON users (bank_id)",
+        "CREATE INDEX IF NOT EXISTS idx_users_user_code ON users (user_code)",
+        "CREATE INDEX IF NOT EXISTS idx_users_employee_code ON users (employee_code)",
+        "CREATE INDEX IF NOT EXISTS idx_users_customer_code ON users (customer_code)",
+        "CREATE INDEX IF NOT EXISTS idx_users_role ON users (role)",
+        "CREATE INDEX IF NOT EXISTS idx_users_branch_code ON users (branch_code)",
+        "CREATE INDEX IF NOT EXISTS idx_users_role_branch ON users (role, branch_code)",
+
+        # Branches: list/search/display
+        "CREATE INDEX IF NOT EXISTS idx_branches_branch_code ON branches (branch_code)",
+        "CREATE INDEX IF NOT EXISTS idx_branches_branch_name ON branches (branch_name)",
+
+        # Loans: most important production queue filters
+        "CREATE INDEX IF NOT EXISTS idx_loans_loan_code ON loans (loan_code)",
+        "CREATE INDEX IF NOT EXISTS idx_loans_branch_code ON loans (branch_code)",
+        "CREATE INDEX IF NOT EXISTS idx_loans_status ON loans (status)",
+        "CREATE INDEX IF NOT EXISTS idx_loans_created_at ON loans (created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_loans_branch_status_created ON loans (branch_code, status, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_loans_customer_status_created ON loans (customer_code, status, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_loans_loan_officer_status ON loans (assigned_loan_officer_code, status, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_loans_risk_officer_status ON loans (assigned_risk_officer_code, status, created_at)",
+
+        # Risk reports and audit history: detail pages need latest report/history
+        "CREATE INDEX IF NOT EXISTS idx_risk_reports_loan_created ON risk_reports (loan_code, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_logs_loan_created ON audit_logs (loan_code, created_at)",
+    ]
+
+    try:
+        with engine.begin() as connection:
+            for statement in index_statements:
+                connection.execute(text(statement))
+
+        print(f"Performance indexes checked/created: {len(index_statements)}")
+    except Exception as error:
+        print(f"Performance index setup skipped or failed: {error}")
+
+
+ensure_performance_indexes()
+
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -89,6 +140,25 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def add_process_time_header(request, call_next):
+    """Adds backend execution time to every API response.
+
+    In browser DevTools -> Network -> selected request -> Headers,
+    check X-Process-Time-ms. This measures backend processing time only.
+    Browser total time may be higher because it includes network and rendering.
+    """
+    start_time = time.perf_counter()
+    response = await call_next(request)
+    process_time_ms = (time.perf_counter() - start_time) * 1000
+    response.headers["X-Process-Time-ms"] = f"{process_time_ms:.2f}"
+    return response
+
+
+# =========================================================
+# DATABASE SESSION
+# =========================================================
 
 # =========================================================
 # DATABASE SESSION
@@ -756,7 +826,27 @@ def home():
         "message": "WiseBank backend running successfully"
     }
 
+@app.get("/health", tags=["System"])
+def health_check():
+    try:
+        check_database_connection()
 
+        return {
+            "status": "healthy",
+            "service": "wisebank-backend",
+            "database": "connected",
+        }
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "unhealthy",
+                "service": "wisebank-backend",
+                "database": "disconnected",
+                "error": str(error),
+            },
+        )
 # =========================================================
 # AUTH
 # =========================================================
@@ -2706,6 +2796,429 @@ def get_super_admin_dashboard(db: Session = Depends(get_db)):
         "branch_performance": branch_performance,
         "role_distribution": role_distribution,
     }
+
+
+
+# =========================================================
+# API V1 - CUSTOMER, BRANCH AND EMPLOYEE PROTECTED ROUTES
+# =========================================================
+
+class CustomerLoanApplyV1(BaseModel):
+    branch_code: str
+    loan_type: str
+    loan_amount: float
+    purpose: str
+
+
+def apply_employee_scope(query, current_user: User):
+    if current_user.role == "SUPER_ADMIN":
+        return query
+
+    if current_user.role == "ADMIN":
+        if current_user.branch_code and current_user.branch_name != "All Branches":
+            return query.filter(User.branch_code == current_user.branch_code)
+        return query
+
+    return query.filter(User.branch_code == current_user.branch_code)
+
+
+@app.post("/api/v1/loans/apply")
+def apply_loan_v1(
+    data: CustomerLoanApplyV1,
+    current_user: User = Depends(require_roles(["CUSTOMER"])),
+    db: Session = Depends(get_db)
+):
+    branch = db.query(Branch).filter(Branch.branch_code == data.branch_code).first()
+
+    if not branch:
+        raise HTTPException(status_code=404, detail="Selected branch not found")
+
+    if not data.loan_type.strip():
+        raise HTTPException(status_code=400, detail="Loan type is required")
+
+    if data.loan_amount <= 0:
+        raise HTTPException(status_code=400, detail="Loan amount must be greater than 0")
+
+    if not data.purpose.strip():
+        raise HTTPException(status_code=400, detail="Loan purpose is required")
+
+    loan = Loan(
+        loan_code=generate_code(db, Loan, "LN", "loan_code"),
+        customer_code=current_user.customer_code,
+        customer_username=current_user.username,
+        customer_name=current_user.name,
+        customer_phone=current_user.phone,
+        branch_code=branch.branch_code,
+        branch_name=branch.branch_name,
+        loan_type=data.loan_type.strip(),
+        loan_amount=data.loan_amount,
+        purpose=data.purpose.strip(),
+        status="Submitted",
+        assigned_loan_officer_code=None,
+        assigned_loan_officer_name=None,
+        assigned_risk_officer_code=None,
+        assigned_risk_officer_name=None,
+        verified_by=None,
+        verified_by_name=None,
+        risk_reviewed_by=None,
+        risk_reviewed_by_name=None,
+        approved_by=None,
+        approved_by_name=None,
+        created_at=datetime.utcnow(),
+    )
+
+    db.add(loan)
+
+    create_audit(
+        db=db,
+        action="Loan Applied",
+        loan_code=loan.loan_code,
+        performed_by=current_user.customer_code,
+        performed_by_name=current_user.name,
+        role=current_user.role,
+        details=f"{current_user.name} applied for {loan.loan_type} loan",
+    )
+
+    db.commit()
+    db.refresh(loan)
+
+    return serialize_loan(loan, db)
+
+
+@app.get("/api/v1/loans/customer")
+def get_customer_loans_v1(
+    page: int = Query(1, ge=1),
+    limit: int = Query(10, ge=1, le=100),
+    status: Optional[str] = Query(None),
+    amount: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    current_user: User = Depends(require_roles(["CUSTOMER"])),
+    db: Session = Depends(get_db)
+):
+    query = db.query(Loan).filter(Loan.customer_code == current_user.customer_code)
+
+    if status and status != "all":
+        query = query.filter(Loan.status == status)
+
+    if amount == "below5":
+        query = query.filter(Loan.loan_amount < 500000)
+
+    if amount == "above5":
+        query = query.filter(Loan.loan_amount >= 500000)
+
+    if search:
+        search_value = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                Loan.loan_code.ilike(search_value),
+                Loan.loan_type.ilike(search_value),
+                Loan.purpose.ilike(search_value),
+                Loan.status.ilike(search_value),
+                Loan.branch_name.ilike(search_value),
+            )
+        )
+
+    query = query.order_by(Loan.created_at.desc())
+    loans, pagination = paginate_query(query, page, limit)
+
+    return {
+        "items": [serialize_loan(loan, db) for loan in loans],
+        **pagination
+    }
+
+
+@app.get("/api/v1/branches")
+def get_branches_v1(
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    search: Optional[str] = Query(None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    query = db.query(Branch)
+
+    if current_user.role == "ADMIN" and current_user.branch_code and current_user.branch_name != "All Branches":
+        query = query.filter(Branch.branch_code == current_user.branch_code)
+
+    if search:
+        search_value = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                Branch.branch_name.ilike(search_value),
+                Branch.branch_code.ilike(search_value),
+                Branch.city.ilike(search_value),
+                Branch.state.ilike(search_value),
+            )
+        )
+
+    query = query.order_by(Branch.created_at.desc())
+    branches, pagination = paginate_query(query, page, limit)
+
+    return {
+        "items": [serialize_branch(branch) for branch in branches],
+        **pagination
+    }
+
+
+@app.post("/api/v1/branches")
+def create_branch_v1(
+    data: BranchCreate,
+    current_user: User = Depends(require_roles(["SUPER_ADMIN", "ADMIN"])),
+    db: Session = Depends(get_db)
+):
+    if current_user.role == "ADMIN" and getattr(current_user, "can_create_branch", "No") != "Yes":
+        raise HTTPException(status_code=403, detail="You do not have permission to create branches")
+
+    existing_branch = db.query(Branch).filter(
+        Branch.branch_name == data.branch_name.strip()
+    ).first()
+
+    if existing_branch:
+        raise HTTPException(status_code=400, detail="Branch already exists")
+
+    branch = Branch(
+        branch_code=generate_code(db, Branch, "BR", "branch_code"),
+        branch_name=data.branch_name.strip(),
+        city=data.city.strip(),
+        state=data.state.strip(),
+        address=data.address,
+        phone=data.phone,
+        created_at=datetime.utcnow(),
+    )
+
+    db.add(branch)
+
+    create_audit(
+        db=db,
+        action="Branch Created",
+        loan_code=None,
+        performed_by=current_user.employee_code or current_user.user_code or current_user.bank_id,
+        performed_by_name=current_user.name,
+        role=current_user.role,
+        details=f"Branch {branch.branch_name} created",
+    )
+
+    db.commit()
+    db.refresh(branch)
+
+    return serialize_branch(branch)
+
+
+@app.delete("/api/v1/branches/{branch_code}")
+def delete_branch_v1(
+    branch_code: str,
+    current_user: User = Depends(require_roles(["SUPER_ADMIN"])),
+    db: Session = Depends(get_db)
+):
+    branch = db.query(Branch).filter(Branch.branch_code == branch_code).first()
+
+    if not branch:
+        raise HTTPException(status_code=404, detail="Branch not found")
+
+    employees = db.query(User).filter(User.branch_code == branch_code).count()
+    loans = db.query(Loan).filter(Loan.branch_code == branch_code).count()
+
+    if employees > 0 or loans > 0:
+        raise HTTPException(status_code=400, detail="Cannot delete branch with employees or loans")
+
+    create_audit(
+        db=db,
+        action="Branch Deleted",
+        loan_code=None,
+        performed_by=current_user.employee_code or current_user.user_code or current_user.bank_id,
+        performed_by_name=current_user.name,
+        role=current_user.role,
+        details=f"Branch {branch.branch_name} deleted",
+    )
+
+    db.delete(branch)
+    db.commit()
+
+    return {"message": "Branch deleted successfully"}
+
+
+@app.get("/api/v1/employees")
+def get_employees_v1(
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    role: Optional[str] = Query(None),
+    branch_code: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    current_user: User = Depends(require_roles(["SUPER_ADMIN", "ADMIN", "BANK_MANAGER"])),
+    db: Session = Depends(get_db)
+):
+    query = db.query(User).filter(User.role != "CUSTOMER")
+    query = apply_employee_scope(query, current_user)
+
+    if role and role != "all":
+        query = query.filter(User.role == role)
+
+    if branch_code and branch_code != "all":
+        query = query.filter(User.branch_code == branch_code)
+
+    if search:
+        search_value = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                User.name.ilike(search_value),
+                User.username.ilike(search_value),
+                User.email.ilike(search_value),
+                User.employee_code.ilike(search_value),
+                User.bank_id.ilike(search_value),
+                User.role.ilike(search_value),
+                User.branch_name.ilike(search_value),
+            )
+        )
+
+    query = query.order_by(User.created_at.desc())
+    employees, pagination = paginate_query(query, page, limit)
+
+    return {
+        "items": [serialize_user(employee) for employee in employees],
+        **pagination
+    }
+
+
+@app.post("/api/v1/employees")
+def create_employee_v1(
+    data: EmployeeCreate,
+    current_user: User = Depends(require_roles(["SUPER_ADMIN", "ADMIN"])),
+    db: Session = Depends(get_db)
+):
+    username = data.username.strip().lower()
+
+    existing_username = db.query(User).filter(User.username == username).first()
+    if existing_username:
+        raise HTTPException(status_code=400, detail="Username already taken")
+
+    if data.email:
+        existing_email = db.query(User).filter(User.email == data.email.strip().lower()).first()
+        if existing_email:
+            raise HTTPException(status_code=400, detail="Email already exists. Use a unique email for each employee.")
+
+    allowed_roles = ["ADMIN", "BANK_MANAGER", "LOAN_OFFICER", "RISK_OFFICER"]
+    if data.role not in allowed_roles:
+        raise HTTPException(status_code=400, detail="Invalid employee role")
+
+    if data.role == "ADMIN" and current_user.role != "SUPER_ADMIN":
+        raise HTTPException(status_code=403, detail="Only Super Admin can create Admin users")
+
+    if current_user.role == "ADMIN":
+        if getattr(current_user, "can_manage_employees", "Yes") != "Yes":
+            raise HTTPException(status_code=403, detail="You do not have permission to manage employees")
+
+        if current_user.branch_code and current_user.branch_name != "All Branches":
+            if data.branch_code != current_user.branch_code:
+                raise HTTPException(status_code=403, detail="You can create employees only for your assigned branch")
+
+    selected_branch = None
+    if data.branch_code:
+        selected_branch = db.query(Branch).filter(Branch.branch_code == data.branch_code).first()
+        if not selected_branch:
+            raise HTTPException(status_code=404, detail="Branch not found")
+
+    if data.role != "ADMIN" and not selected_branch:
+        raise HTTPException(status_code=400, detail="Branch is required for branch-level employees")
+
+    employee_code = generate_code(db, User, "EMP", "employee_code")
+    bank_id = generate_code(db, User, "WB", "bank_id")
+    user_code = generate_code(db, User, "USR", "user_code")
+
+    admin_branch_code = None
+    admin_branch_name = "All Branches"
+
+    if data.role == "ADMIN" and selected_branch:
+        admin_branch_code = selected_branch.branch_code
+        admin_branch_name = selected_branch.branch_name
+
+    employee_branch_code = selected_branch.branch_code if selected_branch else admin_branch_code
+    employee_branch_name = selected_branch.branch_name if selected_branch else admin_branch_name
+
+    employee = User(
+        user_code=user_code,
+        name=data.name.strip(),
+        username=username,
+        password=hash_password(DEFAULT_EMPLOYEE_PASSWORD),
+        role=data.role,
+        email=data.email.strip().lower() if data.email else None,
+        phone=data.phone,
+        employee_code=employee_code,
+        customer_code=None,
+        bank_id=bank_id,
+        branch_code=employee_branch_code,
+        branch_name=employee_branch_name,
+        status="Active",
+        must_change_password="Yes",
+        can_create_branch=normalize_yes_no(data.can_create_branch, "No") if data.role == "ADMIN" else "No",
+        can_manage_employees=normalize_yes_no(data.can_manage_employees, "Yes") if data.role == "ADMIN" else "Yes",
+        can_view_branch_tasks=normalize_yes_no(data.can_view_branch_tasks, "Yes") if data.role == "ADMIN" else "Yes",
+        can_edit_employees=normalize_yes_no(data.can_edit_employees, "No") if data.role == "ADMIN" else "No",
+        can_delete_employees=normalize_yes_no(data.can_delete_employees, "No") if data.role == "ADMIN" else "No",
+        created_by=current_user.employee_code or current_user.user_code or current_user.bank_id,
+        created_by_role=current_user.role,
+        created_at=datetime.utcnow(),
+    )
+
+    db.add(employee)
+
+    create_audit(
+        db=db,
+        action="Employee Created",
+        loan_code=None,
+        performed_by=current_user.employee_code or current_user.user_code or current_user.bank_id,
+        performed_by_name=current_user.name,
+        role=current_user.role,
+        details=f"{data.role} {data.name} created with username {username}",
+    )
+
+    db.commit()
+    db.refresh(employee)
+
+    result = serialize_user(employee)
+    result["default_password"] = DEFAULT_EMPLOYEE_PASSWORD
+
+    return result
+
+
+@app.delete("/api/v1/employees/{employee_code}")
+def delete_employee_v1(
+    employee_code: str,
+    current_user: User = Depends(require_roles(["SUPER_ADMIN", "ADMIN"])),
+    db: Session = Depends(get_db)
+):
+    employee = db.query(User).filter(User.employee_code == employee_code).first()
+
+    if not employee:
+        raise HTTPException(status_code=404, detail="Employee not found")
+
+    if employee.role == "SUPER_ADMIN":
+        raise HTTPException(status_code=400, detail="Cannot delete Super Admin")
+
+    if current_user.role == "ADMIN":
+        if getattr(current_user, "can_delete_employees", "No") != "Yes":
+            raise HTTPException(status_code=403, detail="You do not have permission to delete employees")
+
+        if current_user.branch_code and current_user.branch_name != "All Branches":
+            if employee.branch_code != current_user.branch_code:
+                raise HTTPException(status_code=403, detail="You can delete employees only from your assigned branch")
+
+        if employee.role == "ADMIN":
+            raise HTTPException(status_code=403, detail="Admin cannot delete another Admin")
+
+    create_audit(
+        db=db,
+        action="Employee Deleted",
+        loan_code=None,
+        performed_by=current_user.employee_code or current_user.user_code or current_user.bank_id,
+        performed_by_name=current_user.name,
+        role=current_user.role,
+        details=f"{employee.role} {employee.name} deleted",
+    )
+
+    db.delete(employee)
+    db.commit()
+
+    return {"message": "Employee deleted successfully"}
 
 
 # =========================================================
