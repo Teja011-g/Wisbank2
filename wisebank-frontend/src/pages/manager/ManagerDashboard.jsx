@@ -70,18 +70,16 @@ function ManagerDashboard() {
 
       const [dashboardResponse, loansResponse, reportsResponse, employeeResponse] =
         await Promise.all([
-          getManagerDashboard(currentUser.employee_code),
-          getManagerLoans(currentUser.employee_code),
-          getRiskReports({
-            branch_code: currentUser.branch_code
-          }),
-          getEmployees()
+          getManagerDashboard(),
+          getManagerLoans({ limit: 100 }),
+          getRiskReports(),
+          getEmployees({ limit: 100 })
         ]);
 
       setDashboardData(dashboardResponse.data || {});
-      setLoans(loansResponse.data || []);
+      setLoans(loansResponse.data?.items || []);
       setRiskReports(reportsResponse.data || []);
-      setEmployees(employeeResponse.data || []);
+      setEmployees(employeeResponse.data?.items || []);
     } catch (error) {
       setError(getReadableError(error));
     } finally {

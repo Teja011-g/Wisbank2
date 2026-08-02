@@ -52,9 +52,7 @@ function ManagerRiskReports() {
       setLoading(true);
       setError("");
 
-      const response = await getRiskReports({
-        branch_code: currentUser?.branch_code
-      });
+      const response = await getRiskReports();
 
       setReports(response.data || []);
     } catch (error) {

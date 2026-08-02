@@ -77,15 +77,6 @@ function AdminDashboard() {
     return 0;
   }
 
-  function getViewerCode() {
-    return (
-      currentUser?.employee_code ||
-      currentUser?.user_code ||
-      currentUser?.bank_id ||
-      null
-    );
-  }
-
   function isBranchAssignedAdmin() {
     return (
       currentUser?.role === "ADMIN" &&
@@ -99,16 +90,22 @@ function AdminDashboard() {
       setLoading(true);
       setError("");
 
-      const viewerCode = getViewerCode();
-
       const [dashboardResponse, branchResponse, employeeResponse] =
         await Promise.all([
-          getAdminDashboard(viewerCode),
-          getBranches(),
-          getEmployees(viewerCode)
+          getAdminDashboard(),
+          getBranches({ limit: 100 }),
+          getEmployees({ limit: 100 })
         ]);
 
-      const allBranches = branchResponse.data || [];
+      // The backend already scopes branches/employees to this Admin's
+      // branch when they are not an "All Branches" Admin, but we keep this
+      // client-side filter as a harmless safety net.
+      const allBranches = Array.isArray(branchResponse.data?.items)
+      ? branchResponse.data.items
+      : [];
+      console.log("Branch Response:", branchResponse.data);
+      console.log("Items:", branchResponse.data?.items);
+      console.log("Is Array:", Array.isArray(branchResponse.data?.items));
 
       if (isBranchAssignedAdmin()) {
         setBranches(
@@ -121,7 +118,7 @@ function AdminDashboard() {
       }
 
       setDashboardData(dashboardResponse.data || {});
-      setEmployees(employeeResponse.data || []);
+      setEmployees(employeeResponse.data?.items || []);
     } catch (error) {
       setError(getReadableError(error));
     } finally {
@@ -149,8 +146,19 @@ function AdminDashboard() {
         item.code === branchCode
     );
   }
+  console.log("branches value:", branches);
+  console.log("isArray:", Array.isArray(branches));
+  console.log("constructor:", branches?.constructor?.name);
 
   const branchSummary = useMemo(() => {
+  console.log("branches:", branches);
+  console.log("Array.isArray:", Array.isArray(branches));
+  console.log("Type:", typeof branches);
+
+  if (!Array.isArray(branches)) {
+    return [];
+  }
+
     return branches.map((branch) => {
       const backendStats = getBranchStatsFromBackend(branch.branch_code);
 

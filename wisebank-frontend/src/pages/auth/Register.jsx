@@ -50,8 +50,8 @@ function RegisterPage() {
 
   async function loadBranches() {
     try {
-      const response = await getBranches();
-      setBranches(response.data || []);
+      const response = await getBranches({ limit: 100 });
+      setBranches(response.data?.items || []);
     } catch {
       setBranches([]);
     }

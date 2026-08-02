@@ -9,12 +9,7 @@ import {
   ShieldAlert
 } from "lucide-react";
 
-import {
-  getBranches,
-  createBranch,
-  deleteBranch
-} from "../../api/wisebankApi";
-
+import { getBranches, createBranch, deleteBranch } from "../../api/wisebankApi";
 import { useAuth } from "../../context/AuthContext";
 
 function BranchManagement() {
@@ -25,6 +20,13 @@ function BranchManagement() {
   const [toast, setToast] = useState(null);
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
+
+  const [pagination, setPagination] = useState({
+    page: 1,
+    limit: 10,
+    total: 0,
+    total_pages: 0
+  });
 
   const [formData, setFormData] = useState({
     branch_name: "",
@@ -38,21 +40,7 @@ function BranchManagement() {
     currentUser?.role === "SUPER_ADMIN" ||
     currentUser?.can_create_branch === "Yes";
 
-  async function loadBranches() {
-    try {
-      setLoading(true);
-      const response = await getBranches();
-      setBranches(response.data || []);
-    } catch (error) {
-      showToast("Unable to load branches", "error");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  useEffect(() => {
-    loadBranches();
-  }, []);
+  const canDeleteBranch = currentUser?.role === "SUPER_ADMIN";
 
   function showToast(message, type = "success") {
     setToast({ message, type });
@@ -61,6 +49,37 @@ function BranchManagement() {
       setToast(null);
     }, 3000);
   }
+
+  async function loadBranches(nextPage = pagination.page) {
+  try {
+    setLoading(true);
+    const response = await getBranches({   // ← New with params
+      page: nextPage,
+      limit: pagination.limit,
+      search: search.trim() || undefined
+    });
+    
+  
+
+
+      const data = response.data || {};
+      setBranches(data.items || []);
+      setPagination({
+        page: data.page || nextPage,
+        limit: data.limit || pagination.limit,
+        total: data.total || 0,
+        total_pages: data.total_pages || 0
+      });
+    } catch (error) {
+      showToast(error.response?.data?.detail || "Unable to load branches", "error");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadBranches(1);
+  }, [search, currentUser]);
 
   function handleChange(e) {
     const { name, value } = e.target;
@@ -92,13 +111,7 @@ function BranchManagement() {
         city: formData.city.trim(),
         state: formData.state.trim(),
         address: formData.address.trim() || null,
-        phone: formData.phone.trim() || null,
-        created_by:
-          currentUser?.employee_code ||
-          currentUser?.user_code ||
-          currentUser?.bank_id ||
-          null,
-        created_by_role: currentUser?.role || null
+        phone: formData.phone.trim() || null
       });
 
       showToast("Branch created successfully");
@@ -111,7 +124,7 @@ function BranchManagement() {
         phone: ""
       });
 
-      await loadBranches();
+      await loadBranches(1);
     } catch (error) {
       showToast(error.response?.data?.detail || "Branch creation failed", "error");
     } finally {
@@ -120,6 +133,11 @@ function BranchManagement() {
   }
 
   async function handleDelete(branchCode) {
+    if (!canDeleteBranch) {
+      showToast("Only Super Admin can delete branches", "error");
+      return;
+    }
+
     const confirmDelete = window.confirm(
       "Are you sure you want to delete this branch?"
     );
@@ -129,30 +147,15 @@ function BranchManagement() {
     try {
       await deleteBranch(branchCode);
       showToast("Branch deleted successfully");
-      loadBranches();
+      loadBranches(pagination.page);
     } catch (error) {
       showToast(error.response?.data?.detail || "Branch delete failed", "error");
     }
   }
 
-  const filteredBranches = branches.filter((branch) => {
-    const text = `
-      ${branch.branch_name}
-      ${branch.branch_code}
-      ${branch.city}
-      ${branch.state}
-    `.toLowerCase();
-
-    return text.includes(search.toLowerCase());
-  });
-
   return (
     <div className="page-section">
-      {toast && (
-        <div className={`custom-toast ${toast.type}`}>
-          {toast.message}
-        </div>
-      )}
+      {toast && <div className={`custom-toast ${toast.type}`}>{toast.message}</div>}
 
       <div className="page-header">
         <div>
@@ -164,7 +167,7 @@ function BranchManagement() {
           </p>
         </div>
 
-        <button className="small-btn secondary" onClick={loadBranches}>
+        <button className="small-btn secondary" onClick={() => loadBranches(pagination.page)}>
           <RefreshCw size={16} />
           Refresh
         </button>
@@ -259,7 +262,7 @@ function BranchManagement() {
           <div className="list-card-header">
             <div>
               <h3>All Branches</h3>
-              <p>{filteredBranches.length} branches found</p>
+              <p>{pagination.total} branches found</p>
             </div>
 
             <div className="mini-search">
@@ -274,7 +277,7 @@ function BranchManagement() {
 
           {loading ? (
             <div className="empty-state">Loading branches...</div>
-          ) : filteredBranches.length === 0 ? (
+          ) : branches.length === 0 ? (
             <div className="empty-state">No branches found</div>
           ) : (
             <div className="responsive-table-wrap">
@@ -290,31 +293,22 @@ function BranchManagement() {
                 </thead>
 
                 <tbody>
-                  {filteredBranches.map((branch) => (
+                  {branches.map((branch) => (
                     <tr key={branch.branch_code}>
-                      <td>
-                        <strong>{branch.branch_name}</strong>
-                      </td>
-
+                      <td><strong>{branch.branch_name}</strong></td>
                       <td>{branch.branch_code}</td>
-
                       <td>
                         <span className="inline-icon-text">
                           <MapPin size={14} />
                           {branch.city}, {branch.state}
                         </span>
                       </td>
-
-                      <td>
-                        <span className="status-pill active">
-                          {branch.status || "Active"}
-                        </span>
-                      </td>
-
+                      <td><span className="status-pill active">{branch.status || "Active"}</span></td>
                       <td>
                         <button
                           className="icon-danger-btn"
                           onClick={() => handleDelete(branch.branch_code)}
+                          disabled={!canDeleteBranch}
                         >
                           <Trash2 size={16} />
                         </button>
@@ -325,6 +319,24 @@ function BranchManagement() {
               </table>
             </div>
           )}
+
+          <div className="pagination-row">
+            <button
+              className="small-btn secondary"
+              disabled={pagination.page <= 1 || loading}
+              onClick={() => loadBranches(pagination.page - 1)}
+            >
+              Previous
+            </button>
+            <span>Page {pagination.page} of {pagination.total_pages || 1}</span>
+            <button
+              className="small-btn secondary"
+              disabled={pagination.page >= pagination.total_pages || loading}
+              onClick={() => loadBranches(pagination.page + 1)}
+            >
+              Next
+            </button>
+          </div>
         </div>
       </div>
     </div>

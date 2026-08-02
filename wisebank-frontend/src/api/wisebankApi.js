@@ -10,10 +10,6 @@ export const registerCustomer = (data) => {
   return api.post("/auth/register-customer", data);
 };
 
-export const changePassword = (data) => {
-  return api.put("/auth/change-password", data);
-};
-
 export const sendPasswordCode = (data) => {
   return api.post("/auth/send-password-code", data);
 };
@@ -30,86 +26,66 @@ export const getLoggedInUser = () => {
   return api.get("/auth/me");
 };
 
-export const getProfile = (userCode) => {
-  return api.get(`/profile/${userCode}`);
-};
-
 /* DASHBOARDS */
 
-export const getManagerDashboard = (employeeCode) => {
-  return api.get(`/dashboard/manager/${employeeCode}`);
+export const getManagerDashboard = () => {
+  return api.get("/api/v1/dashboard/manager");
 };
 
-export const getAdminDashboard = (viewerCode = null) => {
-  if (viewerCode) {
-    return api.get("/dashboard/admin", {
-      params: {
-        viewer_code: viewerCode
-      }
-    });
-  }
-
-  return api.get("/dashboard/admin");
+export const getAdminDashboard = () => {
+  return api.get("/api/v1/dashboard/admin");
 };
 
 export const getSuperAdminDashboard = () => {
-  return api.get("/dashboard/super-admin");
+  return api.get("/api/v1/dashboard/super-admin");
 };
 
 /* BRANCHES */
 
-export const getBranches = () => {
-  return api.get("/branches");
+export const getBranches = (params = {}) => {
+  return api.get("/api/v1/branches", { params });
 };
 
 export const createBranch = (data) => {
-  return api.post("/branches", data);
+  return api.post("/api/v1/branches", data);
 };
 
 export const deleteBranch = (branchCode) => {
-  return api.delete(`/branches/${branchCode}`);
+  return api.delete(`/api/v1/branches/${branchCode}`);
 };
 
 /* EMPLOYEES */
 
-export const getEmployees = (viewerCode = null) => {
-  if (viewerCode) {
-    return api.get("/employees", {
-      params: {
-        viewer_code: viewerCode
-      }
-    });
-  }
-
-  return api.get("/employees");
+export const getEmployees = (params = {}) => {
+  return api.get("/api/v1/employees", { params });
 };
 
 export const createEmployee = (data) => {
-  return api.post("/employees", data);
+  return api.post("/api/v1/employees", data);
 };
 
 export const deleteEmployee = (employeeCode) => {
-  return api.delete(`/employees/${employeeCode}`);
+  return api.delete(`/api/v1/employees/${employeeCode}`);
 };
 
 /* CUSTOMER LOANS */
 
 export const applyLoan = (data) => {
-  return api.post("/loans/apply", data);
+  return api.post("/api/v1/loans/apply", data);
 };
 
-export const getCustomerLoans = (customerCode) => {
-  return api.get(`/loans/customer/${customerCode}`);
+export const getCustomerLoans = (params = {}) => {
+  return api.get("/api/v1/loans/customer", { params });
 };
 
-/* LOAN OFFICER - NEW PRODUCTION STYLE */
+/* LOAN OFFICER */
 
 export const getLoanOfficerTasks = (params = {}) => {
   return api.get("/api/v1/loans/loan-officer", { params });
 };
 
-export const getLoanOfficerSummary = (employeeCode) => {
-  return api.get(`/loans/loan-officer/${employeeCode}/summary`);
+export const getLoanOfficerSummary = () => {
+  return api.get("/api/v1/loans/loan-officer/summary");
 };
 
 export const claimLoanOfficerTask = (loanCode) => {
@@ -124,14 +100,14 @@ export const forwardToRisk = (loanCode) => {
   return api.put(`/api/v1/loans/${loanCode}/forward-to-risk`);
 };
 
-/* RISK OFFICER - NEW PRODUCTION STYLE */
+/* RISK OFFICER */
 
 export const getRiskTasks = (params = {}) => {
   return api.get("/api/v1/loans/risk-officer", { params });
 };
 
-export const getRiskOfficerSummary = (employeeCode) => {
-  return api.get(`/loans/risk-officer/${employeeCode}/summary`);
+export const getRiskOfficerSummary = () => {
+  return api.get("/api/v1/loans/risk-officer/summary");
 };
 
 export const claimRiskOfficerTask = (loanCode) => {
@@ -146,7 +122,7 @@ export const forwardToManager = (loanCode) => {
   return api.put(`/api/v1/loans/${loanCode}/forward-to-manager`);
 };
 
-/* MANAGER - NEW PRODUCTION STYLE */
+/* MANAGER */
 
 export const getManagerLoans = (params = {}) => {
   return api.get("/api/v1/loans/manager", { params });
@@ -159,9 +135,9 @@ export const managerDecision = (loanCode, data) => {
 /* REPORTS */
 
 export const getRiskReports = (params = {}) => {
-  return api.get("/risk-reports", { params });
+  return api.get("/api/v1/risk-reports", { params });
 };
 
 export const getAuditLogs = () => {
-  return api.get("/audit-logs");
+  return api.get("/api/v1/audit-logs");
 };

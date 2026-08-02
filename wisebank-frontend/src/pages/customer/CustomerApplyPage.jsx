@@ -22,7 +22,6 @@ function CustomerApplyPage() {
 
   const [success, setSuccess] = useState("");
   const [error, setError] = useState("");
-
   const [createdLoan, setCreatedLoan] = useState(null);
 
   const [formData, setFormData] = useState({
@@ -36,9 +35,7 @@ function CustomerApplyPage() {
   function getReadableError(error) {
     const detail = error?.response?.data?.detail;
 
-    if (typeof detail === "string") {
-      return detail;
-    }
+    if (typeof detail === "string") return detail;
 
     if (Array.isArray(detail)) {
       return detail
@@ -52,9 +49,7 @@ function CustomerApplyPage() {
         .join(", ");
     }
 
-    if (detail && typeof detail === "object") {
-      return JSON.stringify(detail);
-    }
+    if (detail && typeof detail === "object") return JSON.stringify(detail);
 
     return error?.message || "Something went wrong.";
   }
@@ -62,10 +57,8 @@ function CustomerApplyPage() {
   async function loadBranches() {
     try {
       setLoadingBranches(true);
-
-      const response = await getBranches();
-
-      setBranches(response.data || []);
+      const response = await getBranches({ limit: 100 });
+      setBranches(response.data?.items || []);
     } catch (error) {
       setBranches([]);
       setError(getReadableError(error));
@@ -77,6 +70,16 @@ function CustomerApplyPage() {
   useEffect(() => {
     loadBranches();
   }, []);
+
+  useEffect(() => {
+    if (!currentUser) return;
+
+    setFormData((prev) => ({
+      ...prev,
+      branch_code: prev.branch_code || currentUser.branch_code || "",
+      branch_name: prev.branch_name || currentUser.branch_name || ""
+    }));
+  }, [currentUser]);
 
   function handleChange(e) {
     const { name, value } = e.target;
@@ -102,45 +105,14 @@ function CustomerApplyPage() {
   }
 
   function validateForm() {
-    if (!currentUser) {
-      return "Please login again.";
-    }
-
-    if (currentUser.role !== "CUSTOMER") {
-      return "Only customers can apply for loans.";
-    }
-
-    if (!currentUser.customer_code) {
-      return "Customer code missing. Please logout and login again as customer.";
-    }
-
-    if (!currentUser.username) {
-      return "Customer username missing. Please logout and login again.";
-    }
-
-    if (!formData.branch_code) {
-      return "Please select branch.";
-    }
-
-    if (!formData.branch_name) {
-      return "Branch name missing. Please select branch again.";
-    }
-
-    if (!formData.loan_type) {
-      return "Please select loan type.";
-    }
-
-    if (!formData.loan_amount) {
-      return "Please enter loan amount.";
-    }
-
-    if (Number(formData.loan_amount) <= 0) {
-      return "Loan amount must be greater than 0.";
-    }
-
-    if (!formData.purpose.trim()) {
-      return "Please enter loan purpose.";
-    }
+    if (!currentUser) return "Please login again.";
+    if (currentUser.role !== "CUSTOMER") return "Only customers can apply for loans.";
+    if (!currentUser.customer_code) return "Customer code missing. Please logout and login again as customer.";
+    if (!formData.branch_code) return "Please select branch.";
+    if (!formData.loan_type) return "Please select loan type.";
+    if (!formData.loan_amount) return "Please enter loan amount.";
+    if (Number(formData.loan_amount) <= 0) return "Loan amount must be greater than 0.";
+    if (!formData.purpose.trim()) return "Please enter loan purpose.";
 
     return "";
   }
@@ -163,31 +135,15 @@ function CustomerApplyPage() {
       setLoading(true);
 
       const payload = {
-        customer_code: currentUser.customer_code,
-        customer_username: currentUser.username,
-        username: currentUser.username,
-
-        customer_name: currentUser.name,
-        name: currentUser.name,
-
-        customer_phone: currentUser.phone || "",
-        phone: currentUser.phone || "",
-
         branch_code: formData.branch_code,
-        branch_name: formData.branch_name,
-
         loan_type: formData.loan_type,
         loan_amount: Number(formData.loan_amount),
         purpose: formData.purpose.trim()
       };
 
       const response = await applyLoan(payload);
-
       setCreatedLoan(response.data);
-
-      setSuccess(
-        response.data?.message || "Loan application submitted successfully."
-      );
+      setSuccess("Loan application submitted successfully.");
 
       setFormData((prev) => ({
         ...prev,
@@ -262,10 +218,8 @@ function CustomerApplyPage() {
           <div className="classic-form-grid">
             <div className="classic-field">
               <label>Branch</label>
-
               <div className="classic-input-line">
                 <Building2 size={17} />
-
                 <select
                   name="branch_code"
                   value={formData.branch_code}
@@ -287,10 +241,8 @@ function CustomerApplyPage() {
 
             <div className="classic-field">
               <label>Loan Type</label>
-
               <div className="classic-input-line">
                 <FileText size={17} />
-
                 <select
                   name="loan_type"
                   value={formData.loan_type}
@@ -307,10 +259,8 @@ function CustomerApplyPage() {
 
             <div className="classic-field">
               <label>Loan Amount</label>
-
               <div className="classic-input-line">
                 <IndianRupee size={17} />
-
                 <input
                   name="loan_amount"
                   type="number"
@@ -324,10 +274,8 @@ function CustomerApplyPage() {
 
             <div className="classic-field full-width-field">
               <label>Purpose</label>
-
               <div className="classic-input-line">
                 <FileText size={17} />
-
                 <input
                   name="purpose"
                   value={formData.purpose}
@@ -338,11 +286,7 @@ function CustomerApplyPage() {
             </div>
           </div>
 
-          <button
-            className="primary-btn full-btn"
-            type="submit"
-            disabled={loading}
-          >
+          <button className="primary-btn full-btn" type="submit" disabled={loading}>
             {loading ? "Submitting..." : "Submit Application"}
             <Send size={18} />
           </button>

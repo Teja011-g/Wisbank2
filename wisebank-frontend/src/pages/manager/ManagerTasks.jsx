@@ -54,7 +54,7 @@ function ManagerTasks() {
     try {
       setLoading(true);
 
-      const response = await getManagerDashboard(currentUser.employee_code);
+      const response = await getManagerDashboard();
 
       setTasks(response.data.priority_tasks || []);
       setSummary(response.data.summary || {});

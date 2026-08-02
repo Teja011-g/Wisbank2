@@ -82,17 +82,14 @@ function AdminManagement() {
       setError("");
 
       const [employeeResponse, branchResponse] = await Promise.all([
-        getEmployees(),
-        getBranches()
+        getEmployees({ role: "ADMIN", limit: 100 }),
+        getBranches({ limit: 100 })
       ]);
 
-      const employeeList = employeeResponse.data || [];
-      const adminUsers = employeeList.filter(
-        (employee) => employee.role === "ADMIN"
-      );
+      const adminUsers = employeeResponse.data?.items || [];
 
       setAdmins(adminUsers);
-      setBranches(branchResponse.data || []);
+      setBranches(branchResponse.data?.items || []);
     } catch (error) {
       setError(getReadableError(error));
     } finally {
